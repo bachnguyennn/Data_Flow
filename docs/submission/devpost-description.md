@@ -15,6 +15,7 @@ Data Flow is an open agentic website. You load a paper (upload a PDF, paste an a
 - **Nested graph.** Pipeline (data → preprocessing → model → objective → inference) → model blocks → individual layers. Switch with **Pipeline / Model / Blocks**, or double-click a block.
 - **Tensor shapes on edges** where the paper states them. Residual, gradient and conditioning paths are drawn differently from the main data path.
 - **Grounded nodes.** For each node the agent cites a passage and the first words of a sentence. The site, not the model, looks those words up in the paper. A node whose quote is found shows the full sentence in the inspector. A node whose quote isn't found is drawn hatched, labelled "inferred", and reported back to the agent.
+- **Check against the released weights.** For arXiv papers with an official Hugging Face checkpoint, one button (or a request to the assistant) reads only the checkpoint's file headers and config, about 25 KB instead of hundreds of MB, and shows its parameter count, config values and stacked-layer counts next to the drawing, marking where they agree. For the Vision Transformer it matches 10 drawn nodes and finds the 12 stacked encoder layers the paper's text doesn't count. These facts are labelled as the checkpoint's, never cited as the paper's. Papers with no official release say so instead of matching a later model.
 - **Ask about the paper.** A chat assistant answers questions about losses, datasets and settings with quotes and section numbers, and can select a node on the board to explain it.
 - **Accessible and exportable.** A Text view lists the whole graph in data-flow order for keyboard and screen-reader users. Export as PNG, SVG, Mermaid or JSON. Motion turns off under reduced-motion settings.
 - **Works with partners.** On request, and only after you allow it on a consent card, the assistant can send the drawing to Sketch Desk (an editable whiteboard) or send reported numbers to Replication Desk (a statistics check).
@@ -79,7 +80,6 @@ The site passes Stage 1 of the challenge's conformance check (`conformance/check
 - Read figures and tables, not just text. Table 1 of the Vision Transformer paper, for example, isn't in the text the site reads.
 - Load PDFs from more venues, which needs either their CORS support or a small optional proxy.
 - Compare two papers' graphs side by side.
-- [CONFIRM: add anything shipped after 2026-12-26, for example "Check against released weights", only if it is live and in the README.]
 
 ## Built with
 
