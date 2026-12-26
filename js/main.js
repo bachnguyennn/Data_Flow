@@ -381,6 +381,7 @@ class Side {
     const g = page.graph;
     box.append(h("h3", {}, `${g.title}: data flow in order`));
     const info = new Map(toOutline(g).map((x) => [x.id, x]));
+    const matched = Weights.matchedIds();
     const byId = new Map(g.nodes.map((n) => [n.id, n]));
     const parentOf = (n) => (n.parent && byId.has(n.parent) ? n.parent : null);
     const kids = new Map();
@@ -418,7 +419,7 @@ class Side {
         const li = h("li", { class: parts ? "block" : "" }, h("div", { class: "row" },
           h("button", { type: "button", "data-id": n.id, "aria-current": page.selected === n.id ? "true" : null, onclick: () => page.focus(n.id) },
             n.repeat ? `${n.label} ×${n.repeat}` : n.label),
-          h("span", { class: "meta" }, meta)));
+          h("span", { class: "meta" }, matched.has(n.id) ? Weights.tag() : null, meta)));
         if (parts) li.append(list(n.id));
         ol.append(li);
       }
@@ -484,6 +485,8 @@ class Inspector {
     }
     body.append(src);
     if (d.detail) body.append(h("div", { class: "mod" }, h("h4", {}, "What it does"), h("p", { class: "detail" }, d.detail)));
+    // What the released checkpoint shows for this node, when a weights check matched it.
+    body.append(Inspector.weightsMod(d.id));
 
     const rows = [];
     if (d.params) {
@@ -516,6 +519,31 @@ class Inspector {
         quote.setAttribute("aria-label", "Source passage");
       }
     });
+  }
+
+  /**
+   * The "Released weights" module for a node: the checkpoint module it matched, and how
+   * the checkpoint's repeat count and config compare with the graph. Labelled as the
+   * checkpoint's facts. An empty, hidden placeholder when the node did not match.
+   */
+  static weightsMod(id) {
+    const f = Weights.forNode(id);
+    if (!f) return h("div", { id: "insp-weights", hidden: true });
+    const mod = h("div", { class: "mod mod-weights", id: "insp-weights" },
+      h("h4", {}, "Released weights"),
+      h("p", { class: "wt-module" }, dotted(f.match.module)),
+      h("p", { class: "wt-from" }, `In the checkpoint ${f.repo}, not the paper.`));
+    for (const line of f.lines) {
+      mod.append(h("p", { class: "wt-line" }, line.agrees ? icon("check", "icon icon-s") : null, line.text));
+    }
+    if (f.match.why) mod.append(h("p", { class: "wt-why" }, Weights.sentence(f.match.why)));
+    return mod;
+  }
+
+  /** Redo the weights module of the open inspector, without moving focus. */
+  static refreshWeights() {
+    const old = $("#insp-weights");
+    if (old && page.selected) old.replaceWith(Inspector.weightsMod(page.selected));
   }
 
   /** Put the passage in el with the quote marked, matching loosely across spaces and case. */
@@ -737,6 +765,7 @@ class Assistant {
         website_get_method_pack: `${who} is reading the method sections`,
         website_load_paper_link: `${who} is fetching the paper from arXiv`,
         website_focus_node: `${who} is pointing at a node`,
+        website_check_released_weights: `${who} is reading the released weights' headers`,
         paper_reader: "Guide asked the Reader",
         graph_architect: "Guide asked the Architect",
       };
@@ -1229,16 +1258,348 @@ class ChatLinks {
   }
 }
 
+/** Readable names for the config keys js/weights.js compares with the graph. */
+const FACT_LABELS = {
+  hidden_size: "Width", d_model: "Width", n_embd: "Width",
+  num_hidden_layers: "Layers", num_layers: "Layers", n_layer: "Layers", encoder_layers: "Layers",
+  num_attention_heads: "Attention heads", num_heads: "Attention heads", n_head: "Attention heads", encoder_attention_heads: "Attention heads",
+  intermediate_size: "MLP width", d_ff: "MLP width", n_inner: "MLP width", encoder_ffn_dim: "MLP width",
+  patch_size: "Patch size", image_size: "Image size", vocab_size: "Vocabulary",
+};
+const TREE_LINES = 12;
+const MATCH_LINES = 5;
+
+/** Compact parameter count: 86.6M, 1.2B, 590K (as js/weights.js, which loads on first use). */
+function fmtParams(n) {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e5 ? 0 : 1)}K`;
+  return String(n);
+}
+
+/** A module path or repo id that wraps after a dot or slash, never inside a name. */
+function dotted(path, { keep = false } = {}) {
+  const out = [];
+  String(path).split(/(?<=[./])(?=[A-Za-z_])/).forEach((part, i) => {
+    if (i) out.push(h("wbr"));
+    // keep: short parts never break inside (a repo name at its hyphens, say).
+    out.push(keep && part.length <= 28 ? h("span", { class: "nowrap" }, part) : part);
+  });
+  return out;
+}
+
+/**
+ * "Check against released weights": the paper rail's button and panel for App.page's
+ * checkWeights (js/weights.js), plus the inspector row and text-view tag for matched
+ * nodes. Everything here is phrased as the checkpoint's facts, never the paper's. The
+ * agents' check_released_weights action runs the same page operation, so their checks
+ * show here too.
+ */
+class Weights {
+  static running = 0;
+  static failure = null; // {text, detail?, final?, paperId} from the last check that found no weights
+  static allLines = false;
+  static allMatches = false;
+  static key = null;
+
+  static start() {
+    $("#weights-btn").addEventListener("click", Weights.check);
+    // Wrap the page operation so a check started by an agent shows the busy state and
+    // its failure too (the page only calls ui.weights once it has a result).
+    const run = page.checkWeights.bind(page);
+    page.checkWeights = async (...args) => {
+      Weights.running += 1;
+      Weights.failure = null;
+      Weights.render();
+      let result = null;
+      try {
+        result = await run(...args);
+        return result;
+      } finally {
+        Weights.running -= 1;
+        Weights.settle(result);
+      }
+    };
+    Weights.render();
+  }
+
+  static async check() {
+    if (Weights.running) return;
+    try {
+      await page.checkWeights({});
+    } catch (error) {
+      console.error(error);
+      Weights.failure = { paperId: page.paperId, text: "The released weights could not be read. Try again later." };
+      Weights.render();
+    }
+  }
+
+  /** After a check: keep a failure to show inline, in the visitor's terms. */
+  static settle(r) {
+    if (r && !r.ok && !/^The visitor loaded a different paper/.test(r.reason || "")) {
+      // A result with candidates came back from Hugging Face: nothing official was found.
+      const notFound = Array.isArray(r.candidates);
+      const n = notFound ? r.candidates.length : 0;
+      const others = n === 1
+        ? " Hugging Face lists one tagged model, but it looks like a fine-tune or a later paper's model, so it is not compared."
+        : ` Hugging Face lists ${n} tagged models, but they look like fine-tunes or later papers' models, so they are not compared.`;
+      // final: checking again would find the same; a network failure may pass.
+      Weights.failure = notFound
+        ? { paperId: page.paperId, final: true, text: "No official checkpoint is tagged with this paper.", detail: n ? others.trim() : "" }
+        : { paperId: page.paperId, text: r.reason };
+    }
+    Weights.render();
+  }
+
+  /** ui.weights: a new result (or null when the paper changed). */
+  static update(result) {
+    if (result && result.ok) Weights.failure = null;
+    Weights.allLines = false;
+    Weights.allMatches = false;
+    Weights.render();
+    Side.outline();
+    Inspector.refreshWeights();
+  }
+
+  /** The last successful check of the loaded paper, or null. */
+  static current() {
+    const w = page.weights;
+    return w && w.ok && w.paperId === page.paperId ? w : null;
+  }
+
+  /** current(), only while it describes the drawing on the board. */
+  static fresh() {
+    const w = Weights.current();
+    return w && w.comparison && page.graph && w.graph === page.graph ? w : null;
+  }
+
+  static matchedIds() {
+    const w = Weights.fresh();
+    return new Set(w ? w.comparison.matches.map((m) => m.nodeId) : []);
+  }
+
+  /** The text view's small "weights" tag for a matched row. */
+  static tag() {
+    return h("span", { class: "wt-tag" }, icon("check"), "weights", h("span", { class: "visually-hidden" }, ": matches a module in the released checkpoint. "));
+  }
+
+  static sentence(text) {
+    const t = String(text).trim();
+    return `${t.charAt(0).toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? "" : "."}`;
+  }
+
+  /** How the checkpoint's stacked copies compare with the node's ×N, or null. */
+  static repeatOf(c, id) {
+    const a = c.repeats_agree.find((x) => x.nodeId === id);
+    if (a) return { agrees: true, text: `The released weights stack ${a.repeat} copies, as the graph does.` };
+    const d = c.repeats_differ.find((x) => x.nodeId === id);
+    if (d) return { text: `The released weights stack ${d.weightsRepeat} copies; the graph gives ×${d.graphRepeat}.` };
+    const m = c.repeats_missing.find((x) => x.nodeId === id);
+    if (m) return { text: `The released weights stack ${m.weightsRepeat} copies; the graph gives no count.` };
+    return null;
+  }
+
+  /** What the inspector shows for a node: its matched module and notes, or null. */
+  static forNode(id) {
+    const w = Weights.fresh();
+    if (!w) return null;
+    const c = w.comparison;
+    const match = c.matches.find((m) => m.nodeId === id);
+    if (!match) return null;
+    const lines = [];
+    const rep = Weights.repeatOf(c, id);
+    if (rep) lines.push(rep);
+    for (const f of c.config_facts) {
+      if (!f.graph || f.graph.nodeId !== id) continue;
+      // The layer count read off a block's ×N is the repeat line above.
+      if (rep && /^x\d+$/.test(f.graph.text)) continue;
+      lines.push(f.graph.agrees
+        ? { agrees: true, text: `The released config gives ${f.key} = ${f.value}, as the graph does (${f.graph.text}).` }
+        : { text: `The released config gives ${f.key} = ${f.value}; the graph says ${f.graph.text}.` });
+    }
+    return { repo: w.repo, match, lines };
+  }
+
+  /** Config facts to list when no drawing was compared: one per readable name. */
+  static configFacts(config) {
+    const out = [];
+    const seen = new Set();
+    for (const [key, label] of Object.entries(FACT_LABELS)) {
+      if (seen.has(label) || typeof config?.[key] !== "number") continue;
+      seen.add(label);
+      out.push({ key, value: config[key] });
+    }
+    return out;
+  }
+
+  /** The folded module tree as lines: numbered copies already collapse into one ×N line. */
+  static treeLines(wt, hits) {
+    const out = [];
+    const shapeOf = (m) => {
+      const s = (m.shapes || []).find((x) => /(^|\.)weight /.test(x)) || (m.shapes || [])[0] || "";
+      const dims = /\[([^\]]*)\]/.exec(s);
+      return dims ? dims[1].split(",").join("×") : fmtParams(m.params);
+    };
+    const walk = (m, depth) => {
+      if (out.length >= 400) return;
+      if (m.name) {
+        const meta = m.repeat ? `×${m.repeat} · ${fmtParams(m.params_each)} each` : !m.children ? shapeOf(m) : fmtParams(m.params);
+        out.push({ depth, name: m.name, meta, hit: hits.has(m.path) });
+      }
+      for (const s of m.loose || []) {
+        const [rel, dims = ""] = s.split(" ");
+        out.push({ depth: depth + 1, name: rel, meta: dims.replace(/[[\]]/g, "").split(",").join("×"), hit: hits.has(m.path ? `${m.path}.${rel}` : rel) });
+      }
+      for (const kid of m.children || []) walk(kid, depth + 1);
+    };
+    walk(wt.tree, 0);
+    return out;
+  }
+
+  static summary(w) {
+    const c = w.comparison;
+    const n = c ? c.matches.length : 0;
+    return `Read ${w.repo}: ${fmtParams(w.weights.params)} parameters${c ? `; ${n} drawn node${n === 1 ? "" : "s"} match${n === 1 ? "es" : ""} a released module` : ""}.`;
+  }
+
+  static render() {
+    const btn = $("#weights-btn");
+    const w = Weights.current();
+    const busy = Weights.running > 0;
+    if (Weights.failure && Weights.failure.paperId !== page.paperId) Weights.failure = null;
+    const canCheck = !!page.paper && page.paperLink?.kind === "arxiv" && !!page.graph;
+    const stale = !!w && !!page.graph && (!w.comparison || w.graph !== page.graph);
+    $("#weights").hidden = !(canCheck || w || busy || Weights.failure);
+    const hadFocus = document.activeElement === btn;
+    btn.hidden = !(canCheck || busy) || (!busy && ((!!w && !stale) || !!Weights.failure?.final));
+    $("#weights-sub").hidden = btn.hidden;
+    btn.classList.toggle("is-busy", busy);
+    btn.setAttribute("aria-disabled", String(busy));
+    $("#weights-label").textContent = busy ? "Reading the headers…" : (w || Weights.failure) ? "Check the released weights again" : "Check against released weights";
+
+    const status = $("#weights-status");
+    let text = "";
+    let detail = "";
+    if (busy) text = "Reading the checkpoint's headers from Hugging Face…";
+    else if (Weights.failure) ({ text, detail = "" } = Weights.failure);
+    else if (w) text = Weights.summary(w);
+    // The panel shows a success; the status line only says it to screen readers.
+    status.classList.toggle("visually-hidden", !busy && !Weights.failure && !!w);
+    if (status.textContent !== `${text}${detail ? ` ${detail}` : ""}`) {
+      const failed = !busy && !!Weights.failure;
+      status.replaceChildren(failed ? h("span", { class: "err" }, text) : text, detail ? ` ${detail}` : "");
+    }
+    Weights.panel(w, stale);
+    // The button hides once it has done its job: keep keyboard focus nearby.
+    if (hadFocus && btn.hidden) (w ? $("#weights-panel a") : status).focus();
+  }
+
+  static panel(w, stale) {
+    const box = $("#weights-panel");
+    const key = [w, stale, page.graph, Weights.allLines, Weights.allMatches];
+    if (Weights.key && key.every((x, i) => x === Weights.key[i])) return;
+    Weights.key = key;
+    const focusId = box.contains(document.activeElement) ? document.activeElement.id : "";
+    box.replaceChildren();
+    box.hidden = !w;
+    if (!w) return;
+    const c = stale ? null : w.comparison;
+    const wt = w.weights;
+    const label = (id) => w.graph?.nodes.find((n) => n.id === id)?.label || id;
+    const code = (text) => h("code", { class: "wt-code" }, dotted(text));
+
+    box.append(
+      h("p", { class: "wt-repo" }, h("a", { href: `https://huggingface.co/${w.repo}`, target: "_blank", rel: "noopener noreferrer" },
+        h("span", {}, dotted(w.repo, { keep: true })), icon("external", "icon icon-s"), h("span", { class: "visually-hidden" }, " (Hugging Face, opens in a new tab)"))),
+      h("p", { class: "wt-note" }, "The checkpoint's own facts, read from its file headers and config. They are not from the paper."));
+
+    const table = h("table", { class: "kv wt-kv" }, h("caption", { class: "visually-hidden" }, "Facts from the released checkpoint"));
+    const tb = h("tbody");
+    const row = (name, value, extra) => tb.append(h("tr", {}, h("th", { scope: "row" }, name), h("td", {}, value, extra || null)));
+    row("Parameters", `${fmtParams(wt.params)}${wt.params_complete ? "" : " (some shards not read)"}`);
+    row("Tensors", String(wt.tensors));
+    const facts = w.comparison ? w.comparison.config_facts : Weights.configFacts(wt.config);
+    for (const f of facts.slice(0, 6)) {
+      let extra = null;
+      if (c && f.graph) {
+        extra = f.graph.agrees
+          ? h("span", { class: "wt-agree" }, icon("check", "icon icon-s"), h("span", { class: "visually-hidden" }, " (the graph agrees)"))
+          : h("span", { class: "wt-differ" }, ` graph: ${f.graph.text}`);
+      }
+      row(FACT_LABELS[f.key] || f.key, String(f.value), extra);
+    }
+    table.append(tb);
+    box.append(table);
+
+    if (stale) {
+      box.append(h("p", { class: "wt-stale" }, w.comparison
+        ? "Compared with an earlier drawing. Check again to compare the one on the board."
+        : "Checked before this graph was drawn. Check again to compare it with the board."));
+    }
+
+    if (c) {
+      const notes = [];
+      for (const x of c.repeats_agree) notes.push([true, `${label(x.nodeId)}: the released weights stack ${x.repeat} copies of `, code(x.module), ", as the graph does."]);
+      for (const x of c.repeats_differ) notes.push([false, `${label(x.nodeId)}: the released weights stack ${x.weightsRepeat} copies of `, code(x.module), `; the graph gives ×${x.graphRepeat}.`]);
+      for (const x of c.repeats_missing) notes.push([false, `${label(x.nodeId)}: the released weights stack ${x.weightsRepeat} copies of `, code(x.module), "; the graph gives no count."]);
+      if (notes.length) {
+        box.append(h("ul", { class: "wt-notes" }, notes.map(([agrees, ...parts]) => h("li", {}, agrees ? icon("check", "icon icon-s") : null, h("span", {}, ...parts)))));
+      }
+
+      box.append(h("h3", { class: "wt-h" }, `Matched on the board${c.matches.length ? ` (${c.matches.length})` : ""}`));
+      if (!c.matches.length) {
+        box.append(h("p", { class: "wt-empty" }, "No drawn node could be paired with a released module with confidence."));
+      } else {
+        const shown = Weights.allMatches ? c.matches : c.matches.slice(0, MATCH_LINES);
+        const list = h("ul", { class: "wt-matches", id: "wt-matches" });
+        for (const m of shown) {
+          const light = () => Board.view?.light([m.nodeId]);
+          const dim = () => Board.view?.light([]);
+          list.append(h("li", {}, h("button", {
+            type: "button", onclick: () => page.focus(m.nodeId),
+            onmouseenter: light, onfocus: light, onmouseleave: dim, onblur: dim,
+          }, h("span", { class: "wt-node" }, label(m.nodeId)), h("span", { class: "visually-hidden" }, " matches "), h("span", { class: "wt-mod" }, dotted(m.module)))));
+        }
+        box.append(list);
+        if (c.matches.length > MATCH_LINES) {
+          box.append(h("button", {
+            type: "button", class: "linkish wt-more", id: "wt-more-matches", "aria-expanded": String(Weights.allMatches), "aria-controls": "wt-matches",
+            onclick: () => { Weights.allMatches = !Weights.allMatches; Weights.render(); },
+          }, Weights.allMatches ? "Show fewer matches" : `Show all ${c.matches.length} matches`));
+        }
+      }
+    }
+
+    const hits = new Set(c ? c.matches.flatMap((m) => m.module.split(" + ")) : []);
+    const lines = Weights.treeLines(wt, hits);
+    const shown = Weights.allLines ? lines : lines.slice(0, TREE_LINES);
+    box.append(h("h3", { class: "wt-h", id: "wt-tree-h" }, "Module tree"));
+    box.append(h("ol", { class: "wt-tree", id: "wt-tree", "aria-labelledby": "wt-tree-h" }, shown.map((l) => h("li", { class: l.hit ? "hit" : "", style: `--d:${Math.max(0, l.depth - 1)}` },
+      h("span", { class: "n" }, dotted(l.name)), h("span", { class: "m" }, l.meta),
+      l.hit ? icon("check", "icon icon-s") : null, l.hit ? h("span", { class: "visually-hidden" }, " (matches a drawn node)") : null))));
+    if (lines.length > TREE_LINES) {
+      box.append(h("button", {
+        type: "button", class: "linkish wt-more", id: "wt-more-lines", "aria-expanded": String(Weights.allLines), "aria-controls": "wt-tree",
+        onclick: () => { Weights.allLines = !Weights.allLines; Weights.render(); },
+      }, Weights.allLines ? `Show the first ${TREE_LINES} lines` : `Show all ${lines.length} lines`));
+    }
+    box.append(h("p", { class: "wt-foot" }, `Read ${(w.bytes / 1024).toFixed(1)} KB from huggingface.co: file headers and config only.`));
+    if (focusId) document.getElementById(focusId)?.focus();
+  }
+}
+
 // Connect the page object's hooks to the view.
 page.ui = {
   paper: (summary) => {
     Side.paper(summary);
     Share.update();
+    Weights.render();
   },
   graph: async (graph, opts = {}) => {
     $("#undo-btn").disabled = page.history.length === 0;
     $("#export-menu").classList.toggle("disabled", !graph);
     Share.update();
+    Weights.render();
     ChatLinks.schedule();
     Empty.update();
     Side.levels();
@@ -1266,6 +1627,7 @@ page.ui = {
   expand: ({ focus } = {}) => {
     Board.wipeTo(focus);
   },
+  weights: (result) => Weights.update(result),
   busy: (on, text) => {
     if (on && !Assistant.linkRelease) Assistant.linkRelease = Busy.show(text || "Working…");
     else if (on) Busy.text(text);
@@ -1287,6 +1649,7 @@ $("#skip-link").addEventListener("click", (e) => {
   target.focus();
 });
 ChatLinks.start();
+Weights.start();
 Side.levels();
 Empty.update();
 Share.start();

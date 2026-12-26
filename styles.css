@@ -295,6 +295,62 @@ ul, ol { padding: 0; list-style: none; }
 .passage mark { background: rgba(244, 154, 176, 0.24); color: #FFE3EA; border-bottom: 1.5px solid var(--pink); padding: 0 1px; }
 .cite { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
 
+/* Released weights: a source outside the paper, so it stays plain chalk. Only agreement
+   with the graph is green (a checked fact); the repo link is yellow like "View on arXiv". */
+.weights { scroll-margin-top: 72px; }
+.weights-btn { width: 100%; justify-content: flex-start; text-align: left; }
+.weights-btn .pulse { display: none; }
+.weights-btn.is-busy .pulse { display: block; margin: 0 4px 0 5px; }
+.weights-btn.is-busy > .icon { display: none; }
+.weights-btn[aria-disabled="true"] { cursor: progress; color: var(--chalk-2); }
+.weights-btn[aria-disabled="true"]:hover { background: transparent; border-color: var(--line-2); }
+.weights-sub { margin-top: 6px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.weights-status { margin-top: 10px; font-size: 13px; line-height: 1.45; color: var(--chalk-2); }
+.weights-status .err { color: var(--brick); }
+.weights-status:empty { display: none; }
+.weights-status:focus { outline: none; }
+.weights-status:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+.weights-panel { margin-top: 12px; }
+.weights-btn:not([hidden]) ~ .weights-panel { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.wt-repo a { display: inline-flex; align-items: baseline; gap: 6px; font: 13px/1.35 var(--mono); color: var(--yellow); overflow-wrap: anywhere; text-underline-offset: 3px; }
+.wt-repo a .icon { align-self: center; }
+.wt-repo .nowrap { white-space: nowrap; }
+.wt-note { margin-top: 4px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+.wt-kv { margin-top: 10px; }
+.wt-kv th { width: auto; }
+.wt-kv td { text-align: right; }
+.wt-agree .icon { color: var(--green); margin-left: 6px; vertical-align: -2px; }
+.wt-differ { margin-left: 6px; font-family: var(--sans); font-size: 12px; color: var(--chalk-2); }
+.wt-stale { margin-top: 10px; padding: 7px 10px; border: 1px solid var(--line-2); border-radius: 6px; font-size: 13px; line-height: 1.4; color: var(--chalk-2); }
+.wt-notes { display: grid; gap: 6px; margin-top: 10px; font-size: 13px; line-height: 1.45; color: var(--chalk-2); }
+.wt-notes li { display: flex; gap: 6px; align-items: flex-start; }
+.wt-notes .icon { color: var(--green); margin-top: 2px; }
+.wt-code { font: 12px var(--mono); color: var(--chalk); overflow-wrap: anywhere; }
+.wt-h { margin: 16px 0 4px; font-size: 12.5px; font-weight: 700; color: var(--chalk-2); }
+.wt-empty { font-size: 13px; color: var(--muted); }
+.wt-matches { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.wt-matches button { width: 100%; display: grid; background: none; border: 0; border-radius: 6px; padding: 5px 8px; text-align: left; color: var(--chalk-2); font-size: 13.5px; line-height: 1.35; }
+.wt-matches button:hover, .wt-matches button:focus-visible { background: var(--raise); color: var(--chalk); }
+.wt-node { overflow-wrap: anywhere; }
+.wt-mod { font: 12px/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.wt-tree { margin-top: 2px; font: 12px/1.45 var(--mono); }
+.wt-tree li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; padding: 1px 0 1px calc(var(--d, 0) * 12px); }
+.wt-tree .n { min-width: 0; color: var(--chalk-2); overflow-wrap: anywhere; }
+.wt-tree .m { color: var(--muted); }
+.wt-tree li.hit .n { color: var(--chalk); }
+.wt-tree .icon { align-self: center; color: var(--green); }
+.wt-more { margin-top: 6px; font-size: 12.5px; }
+.wt-foot { margin-top: 12px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+/* Inspector row and the text view's tag for a matched node. */
+.wt-module { font: 13px/1.4 var(--mono); color: var(--chalk); overflow-wrap: anywhere; }
+.wt-from { margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.wt-line { display: flex; gap: 6px; align-items: flex-start; margin-top: 8px; font-size: 14px; line-height: 1.45; color: var(--chalk-2); max-width: 65ch; }
+.wt-line .icon { color: var(--green); margin-top: 3px; }
+.wt-why { margin-top: 6px; font-size: 13px; line-height: 1.45; color: var(--muted); max-width: 65ch; overflow-wrap: anywhere; }
+.mod:has(+ #insp-weights[hidden]:last-child) { border-bottom: 0; }
+.wt-tag { display: inline-flex; align-items: center; gap: 3px; margin-right: 8px; padding: 0 7px 0 5px; border: 1px solid #557A55; border-radius: 999px; font-size: 11.5px; line-height: 18px; color: var(--green); vertical-align: 1px; }
+.wt-tag .icon { width: 12px; height: 12px; stroke-width: 2.25; }
+
 /* Assistant: the runtime reads these variables. White text sits on --ns-primary. */
 .assistant { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .assistant-head { padding: 12px 16px 8px; }
