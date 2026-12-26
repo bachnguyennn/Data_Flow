@@ -504,7 +504,9 @@ export function mountApp(root, { engine, trace, manifest, connect = null }) {
       const disclosure = settingsSlot.closest("details");
       if (disclosure && root.contains(disclosure)) {
         disclosure.classList.add("ns-settings");
-        if (needsByok) disclosure.open = true;
+        // A theme can keep the drawer closed until the visitor needs it
+        // (data-ns-autoopen="false"); sending without a key still opens it.
+        if (needsByok && disclosure.dataset.nsAutoopen !== "false") disclosure.open = true;
         settingsSlot.innerHTML = trustedHtml(settingsBodyHtml);
       } else {
         settingsSlot.innerHTML = trustedHtml(settingsHtml);

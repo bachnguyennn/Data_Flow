@@ -8,6 +8,7 @@ colors:
   raised-slate: "#2C3D35"
   line: "#34463E"
   line-strong: "#42564C"
+  line-field: "#6B7F75"
   chalk: "#ECEEE6"
   chalk-soft: "#C9D1CB"
   muted: "#9EAAA3"
@@ -91,7 +92,7 @@ The seminar chalkboard after a good lecture: a flat slate-green board with the m
 
 ## Colors
 
-Slate neutrals carry the shell: `board` under the graph, `rail` for side panels, `deep-slate` for the header and inputs, `raised-slate` for hover and cards. Coloured chalk does real jobs and nothing else. Each operation category gets one colour: lilac for data and input, yellow for embedding, pink for attention, green for layers, blue for normalisation and residual paths, orange for outputs and objectives. Yellow also marks focus and live agent state, green marks cited facts and finished agents, brick marks errors. Pipeline stages own flat chalk-dust fields tinted from the same hues (`#2F4A3A`, `#3D3F2F`, `#423641`, `#2D4150`, `#393850`, `#463A2F`), with a lighter tint for nested blocks.
+Slate neutrals carry the shell: `board` under the graph, `rail` for side panels, `deep-slate` for the header and inputs, `raised-slate` for hover and cards. Hairlines between regions use `line`/`line-strong`; borders that mark a control (inputs, the drop zone, the level radios) use `line-field`, which holds 3:1 on the rail. Coloured chalk does real jobs and nothing else. Each operation category gets one colour: lilac for data and input, yellow for embedding, pink for attention, green for layers, blue for normalisation and residual paths, orange for outputs and objectives. Yellow also marks focus and live agent state, green marks cited facts and finished agents, brick marks errors. Pipeline stages own flat chalk-dust fields tinted from the same hues (`#2F4A3A`, `#3D3F2F`, `#423641`, `#2D4150`, `#393850`, `#463A2F`), with a lighter tint for nested blocks.
 
 ## Typography
 
@@ -99,7 +100,7 @@ Atkinson Hyperlegible Next for all UI, chosen for legibility. Atkinson Hyperlegi
 
 ## Layout
 
-Desktop: a 56px header, then three columns: 264px paper rail, the board, and a 388px right rail (inspector modules above the chat). Under 900px the page stacks: board (72vh), paper rail, then inspector and chat. One 4/8/16/28 spacing rhythm.
+Desktop: a 56px header, then three columns: 264px paper rail, the board, and a 388px right rail (inspector modules above the chat). While a node is selected the inspector takes up to 62% of the right rail so its passage shows without scrolling; AI model settings stay closed until the visitor presses Draw or Send without a key. Under 900px the page stacks: board (72vh), paper rail, then inspector and chat, and a selected node opens the inspector as a bottom sheet over the board. One 4/8/16/28 spacing rhythm.
 
 ## Elevation & Depth
 
@@ -111,9 +112,14 @@ Node shape encodes operation kind: barrel for data, rounded rectangle for embedd
 
 ## Components
 
-- **Board toolbar:** standard buttons (Undo drawing, Text view toggle, Fit, Zoom), translucent rail fill.
-- **Legend:** always on the board while a graph shows, with the encoding spelled out.
-- **Inspector modules:** hairline-ruled stack: coloured category tab, title, cited or inferred badge, shapes table in mono, the source passage in serif with the quote marked in pink.
+- **Board toolbar:** standard buttons (Undo drawing, Text view toggle, Fit, Zoom), translucent rail fill. Under 900px the labelled buttons go icon-only and keep their names for screen readers.
+- **Board note:** a full-width strip under the toolbar (example drawing, shared link), never floating over the graph. The toolbar strip and the legend are passed to the graph view as insets, so fitting keeps the graph clear of both. The note hides itself after the first pan, zoom or selection.
+- **Legend:** on the board while a graph shows, with the encoding spelled out ("double-click to open" with a mouse, "select it, then Open" on touch). Hidden in Text view.
+- **Text view:** the hierarchy depth-first as nested numbered lists, each level in data-flow order; blocks are rows too, so a keyboard user can select a block and open it from the inspector.
+- **Inspector modules:** hairline-ruled stack: coloured category tab (chalk for blocks), title, cited or inferred badge, then the source passage in serif with the quote marked in pink, what it does, and the shapes table in mono. When the paper states no shape, the table folds shut.
+- **Bottom sheet (under 900px):** the inspector rises over the board when a node is selected, with a Close button; Escape closes it and returns focus; the board pans the node above it. The slide is off under reduced motion.
+- **Level radios:** one segmented row of up to four.
+- **Board start steps:** the first step not done is marked current in yellow; with a paper but no key the main button reads "Add your AI key to draw" as a yellow outline, and turns solid yellow "Draw the data flow" once a key is saved.
 - **Agent chips:** header pills, one per agent; yellow while working, green when done.
 - **Signature move:** edges draw on like chalk strokes in data-flow order as the graph lands; opening a block wipes the board and redraws the nested level. Both turn off under reduced motion.
 

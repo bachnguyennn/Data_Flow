@@ -2,9 +2,9 @@
 
 import { App } from "./app.js";
 import { Paper } from "./paper.js";
-import { GraphView } from "./graph-view.js";
+import * as GraphViewModule from "./graph-view.js";
 import { loadPdfjs } from "./pdf.js";
-import { CATEGORIES, categoryOf, visibleGraph, maxDepth, toMermaid, toOutline, toDsl } from "./graph-model.js";
+import { CATEGORIES, categoryOf, visibleGraph, maxDepth, toMermaid, toOutline, toDsl, topoOrder } from "./graph-model.js";
 import { shareUrl, readShareParams } from "./share.js";
 import { loadExamples, exampleUrl, exampleFor, hasExampleMarker, sameGraphText } from "./examples.js";
 
@@ -12,6 +12,9 @@ const page = App.page;
 const $ = (sel) => document.querySelector(sel);
 const LEVEL_NAMES = ["Pipeline", "Model", "Blocks", "Layers", "Detail"];
 const AGENT_LABELS = { dataflow_guide: "Guide", paper_reader: "Reader", graph_architect: "Architect" };
+const NARROW = matchMedia("(max-width: 900px)");
+const TOUCH_OR_NARROW = matchMedia("(pointer: coarse), (max-width: 900px)");
+const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 const DRAW_REQUEST = "Draw the data flow of this paper: the overall pipeline, with the model architecture nested inside it and tensor shapes where the paper gives them.";
 
 /** Build an element: h("p", {class: "x"}, "text", child). Text is always set as text. */
@@ -46,32 +49,153 @@ function announce(text) {
   setTimeout(() => { live.textContent = text; }, 30);
 }
 
+/**
+ * The graph libraries (Cytoscape and ELK, about 1.9 MB) load on first use, not with the
+ * page: graph-view.js loads them when it offers loadGraphLibs, else they load here.
+ */
+const libScripts = new Map();
+function loadScript(path) {
+  const src = new URL(path, import.meta.url).href;
+  if (!libScripts.has(src)) {
+    libScripts.set(src, new Promise((resolve, reject) => {
+      const el = document.createElement("script");
+      el.src = src;
+      el.onload = resolve;
+      el.onerror = () => {
+        libScripts.delete(src);
+        el.remove();
+        reject(new Error(`Could not load ${path}`));
+      };
+      document.head.append(el);
+    }));
+  }
+  return libScripts.get(src);
+}
+function graphLibs() {
+  if (typeof GraphViewModule.loadGraphLibs === "function") return GraphViewModule.loadGraphLibs();
+  if (window.cytoscape && window.ELK) return Promise.resolve();
+  return Promise.all([loadScript("../vendor/cytoscape.min.js"), loadScript("../vendor/elk.bundled.js")]);
+}
+
 class Board {
   static view = null;
   static textMode = false;
   static drawing = Promise.resolve();
+  static ready = null;
+  static lastInsets = null;
 
   static start() {
-    if (!window.cytoscape || !window.ELK) {
-      $("#crumbs").textContent = "The graph library did not load. Reload the page to try again.";
-      return;
-    }
-    Board.view = new GraphView($("#cy"), {
-      onSelect: (id) => page.select(id),
-      onOpen: (id) => {
-        if (page.graph && page.graph.nodes.some((n) => n.parent === id)) page.toggleGroup(id);
-      },
-    });
-    new ResizeObserver(() => Board.view.resize()).observe($("#cy"));
     Board.legend();
-    $("#fit-btn").addEventListener("click", () => Board.view.fit());
-    $("#zoom-in").addEventListener("click", () => Board.view.zoomBy(1.25));
-    $("#zoom-out").addEventListener("click", () => Board.view.zoomBy(0.8));
+    TOUCH_OR_NARROW.addEventListener("change", Board.legend);
+    $("#fit-btn").addEventListener("click", () => Board.fit());
+    $("#zoom-in").addEventListener("click", () => Board.view?.zoomBy(1.25));
+    $("#zoom-out").addEventListener("click", () => Board.view?.zoomBy(0.8));
     $("#undo-btn").addEventListener("click", () => {
       const r = page.undo();
       if (r.ok) announce(`Back to the earlier drawing: ${r.title}.`);
     });
     $("#view-btn").addEventListener("click", () => Board.setTextMode(!Board.textMode));
+    const watch = new ResizeObserver(() => Board.insets());
+    for (const el of [$("#board"), $("#board .board-bar"), $("#legend")]) watch.observe(el);
+  }
+
+  /** Load the libraries and make the board, once. Later calls share the same promise. */
+  static ensure() {
+    if (!Board.ready) {
+      Board.ready = (async () => {
+        const slow = setTimeout(() => { Board.release = Busy.show("Setting up the board…"); }, 250);
+        try {
+          await graphLibs();
+          if (!window.cytoscape || !window.ELK) throw new Error("The graph libraries are missing.");
+          Board.view = new GraphViewModule.GraphView($("#cy"), {
+            onSelect: (id) => page.select(id),
+            onOpen: (id) => {
+              if (page.graph && page.graph.nodes.some((n) => n.parent === id)) page.toggleGroup(id);
+            },
+          });
+          // A reworked view may finish setting up after construction.
+          if (Board.view.ready && typeof Board.view.ready.then === "function") await Board.view.ready;
+          new ResizeObserver(() => Board.view.resize()).observe($("#cy"));
+          if (Board.lastInsets && typeof Board.view.setInsets === "function") Board.view.setInsets(Board.lastInsets);
+        } catch (error) {
+          console.error(error);
+          Board.ready = null;
+          $("#crumbs").textContent = "The graph library did not load. Check your connection and try again.";
+          throw error;
+        } finally {
+          clearTimeout(slow);
+          Board.release?.();
+          Board.release = null;
+        }
+      })();
+    }
+    return Board.ready;
+  }
+
+  /** Start loading the libraries early, when a drawing is likely soon. */
+  static prefetch() {
+    Board.ensure().catch(() => {});
+  }
+
+  static fit() {
+    const v = Board.view;
+    if (!v) return;
+    if (typeof v.fitAll === "function") v.fitAll();
+    else if (typeof v.setInsets === "function" || !Board.lastInsets) v.fit();
+    else Board.fitInside(Board.lastInsets);
+  }
+
+  /** Fit clear of the insets, for a view that cannot take them itself. */
+  static fitInside({ top, bottom, left, right }) {
+    const cy = Board.view?.cy;
+    if (!cy || !cy.elements().length) return;
+    const W = cy.width();
+    const H = cy.height();
+    const bb = cy.elements().boundingBox({ includeLabels: true });
+    if (!bb.w || !bb.h) return;
+    const zoom = Math.max(cy.minZoom(), Math.min(1.25, (W - left - right) / bb.w, (H - top - bottom) / bb.h));
+    cy.viewport({
+      zoom,
+      pan: { x: left + (W - left - right - bb.w * zoom) / 2 - bb.x1 * zoom, y: top + (H - top - bottom - bb.h * zoom) / 2 - bb.y1 * zoom },
+    });
+  }
+
+  /**
+   * Tell the view what covers the board: the toolbar strip (with the note) above and the
+   * legend below, so fitting keeps the graph clear of both.
+   */
+  static insets() {
+    const board = $("#board");
+    const box = board.getBoundingClientRect();
+    if (!box.height) return;
+    const bar = board.querySelector(".board-bar").getBoundingClientRect();
+    const top = Math.ceil(bar.bottom - box.top) + 10;
+    board.style.setProperty("--bar-h", `${top}px`);
+    const legend = $("#legend");
+    const bottom = legend.hidden ? 20 : Math.ceil(box.bottom - legend.getBoundingClientRect().top) + 12;
+    const next = { top, bottom, left: 24, right: 24 };
+    const last = Board.lastInsets;
+    if (last && last.top === top && last.bottom === bottom) return;
+    Board.lastInsets = next;
+    if (typeof Board.view?.setInsets === "function") Board.view.setInsets(next);
+  }
+
+  /** On a phone, pan so the selected node sits above the bottom sheet. */
+  static reveal(id) {
+    const cy = Board.view?.cy;
+    if (!cy || !id || !$("#inspector").classList.contains("sheet")) return;
+    const node = cy.getElementById(id);
+    if (!node || !node.length) return;
+    const box = $("#cy").getBoundingClientRect();
+    const top = (Board.lastInsets?.top || 56);
+    const bottom = Math.min(box.height, $("#inspector").getBoundingClientRect().top - box.top) - 16;
+    if (bottom - top < 60) return;
+    const p = node.renderedPosition();
+    const dy = p.y < top || p.y > bottom ? (top + bottom) / 2 - p.y : 0;
+    const dx = p.x < 16 || p.x > box.width - 16 ? box.width / 2 - p.x : 0;
+    if (!dx && !dy) return;
+    if (reducedMotion()) cy.panBy({ x: dx, y: dy });
+    else cy.animate({ panBy: { x: dx, y: dy }, duration: 260, easing: "ease-out-cubic" });
   }
 
   static legend() {
@@ -82,20 +206,27 @@ class Board {
       list.append(h("li", {}, h("i", { class: `sw sw-${key}`, style: `--c:${c.color}` }), c.label));
     }
     list.append(h("li", {}, h("i", { class: "sw sw-inferred" }), "Inferred, not cited"));
-    list.append(h("li", {}, h("i", { class: "sw sw-group" }), "Block, double-click to open"));
+    list.append(h("li", {}, h("i", { class: "sw sw-group" }), TOUCH_OR_NARROW.matches ? "Block: select it, then Open" : "Block: double-click to open"));
   }
 
   static async draw({ animate = true, keepViewport = false } = {}) {
-    if (!Board.view || !page.graph) return;
+    if (!page.graph) return;
+    try {
+      await Board.ensure();
+    } catch {
+      return;
+    }
+    if (!page.graph) return;
     const view = visibleGraph(page.graph, page.expanded);
     Board.drawing = Board.view.render(view, { animate, keepViewport });
     await Board.drawing;
+    if (!keepViewport && typeof Board.view.setInsets !== "function") Board.fit();
     Board.view.select(page.selected);
   }
 
   static async wipeTo(focus) {
     const wipe = $("#wipe");
-    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduce = reducedMotion();
     if (!reduce && !Board.textMode) {
       wipe.classList.remove("go");
       void wipe.offsetWidth;
@@ -103,7 +234,7 @@ class Board {
       await new Promise((r) => setTimeout(r, 240));
     }
     await Board.draw({ animate: !reduce });
-    if (focus) Board.view.select(focus, { center: true });
+    if (focus) Board.view?.select(focus, { center: true });
     Side.levels();
     Side.crumbs();
     Side.outline();
@@ -116,19 +247,20 @@ class Board {
     $("#view-btn use").setAttribute("href", on ? "#i-graph" : "#i-list");
     $("#outline").hidden = !on || !page.graph;
     $("#cy").classList.toggle("is-hidden", on);
+    $("#legend").hidden = on || !page.graph;
     if (on) {
       Side.outline();
       $("#outline").focus();
-    } else {
+    } else if (Board.view) {
       Board.view.resize();
-      Board.view.fit();
+      Board.fit();
     }
   }
 }
 
 class Side {
   static paper(summary) {
-    $("#paper-error").hidden = true;
+    Side.clearError();
     $("#paper-empty").hidden = !!summary;
     $("#paper-card").hidden = !summary;
     $("#paper-title").textContent = summary ? summary.title : "No paper yet";
@@ -139,14 +271,35 @@ class Side {
       link.hidden = !summary.link;
       if (summary.link) link.href = summary.link;
       announce(`Paper ready: ${summary.title}.`);
+      // A drawing usually follows a paper: fetch the graph libraries meanwhile.
+      Board.prefetch();
     }
     Empty.update();
   }
 
-  static error(text) {
+  /** Show an error under the link row; field "link" also marks the link box invalid. */
+  static error(text, { field = null } = {}) {
+    if (!text) {
+      Side.clearError();
+      return;
+    }
     const el = $("#paper-error");
     el.textContent = text;
     el.hidden = false;
+    const input = $("#paper-link");
+    if (field === "link") {
+      input.setAttribute("aria-invalid", "true");
+      input.setAttribute("aria-describedby", "paper-error link-help");
+    }
+  }
+
+  static clearError() {
+    const el = $("#paper-error");
+    el.hidden = true;
+    el.textContent = "";
+    const input = $("#paper-link");
+    input.removeAttribute("aria-invalid");
+    input.setAttribute("aria-describedby", "link-help");
   }
 
   static sections() {
@@ -165,8 +318,9 @@ class Side {
         type: "button",
         onmouseenter: light, onfocus: light, onmouseleave: dim, onblur: dim,
         onclick: () => { if (ids[0]) page.focus(ids[0]); },
-        "aria-label": `${section}: ${count} ${count === 1 ? "node" : "nodes"}. Select the first.`,
-      }, h("span", { class: "sec-name" }, section), h("span", { class: "sec-count" }, String(count)))));
+        title: "Select the first node that cites it",
+      }, h("span", { class: "sec-name" }, section), h("span", { class: "visually-hidden" }, " · "),
+      h("span", { class: "sec-count" }, String(count)), h("span", { class: "visually-hidden" }, count === 1 ? " node" : " nodes"))));
     }
   }
 
@@ -178,6 +332,7 @@ class Side {
       return;
     }
     const top = maxDepth(page.graph);
+    box.style.setProperty("--n", String(Math.min(top + 1, LEVEL_NAMES.length, 4)));
     for (let d = 0; d <= Math.min(top, LEVEL_NAMES.length - 1); d += 1) {
       const on = page.level === d;
       box.append(h("button", {
@@ -214,34 +369,71 @@ class Side {
     }
   }
 
+  /**
+   * The text view: the hierarchy depth-first, each level in data-flow order, as nested
+   * lists. Blocks are rows too, so a keyboard user can select one and open it.
+   */
   static outline() {
     const box = $("#outline");
+    const keep = document.activeElement?.closest?.("#outline button")?.dataset.id;
     box.replaceChildren();
     if (!page.graph) return;
-    box.append(h("h3", {}, `${page.graph.title}: data flow in order`));
-    const byId = new Map(page.graph.nodes.map((n) => [n.id, n]));
-    const ol = h("ol", {});
-    let lastPath = "";
-    for (const item of toOutline(page.graph)) {
-      if (page.graph.nodes.some((n) => n.parent === item.id)) continue;
-      const chain = [];
-      let p = byId.get(item.id).parent;
-      while (p) {
-        const g = byId.get(p);
-        chain.unshift(g.repeat ? `${g.label} ×${g.repeat}` : g.label);
-        p = g.parent;
-      }
-      const path = chain.join(" › ");
-      if (path !== lastPath) {
-        ol.append(h("li", { class: "group", "aria-hidden": "true" }, path || "Pipeline"));
-        lastPath = path;
-      }
-      const meta = [item.category, item.from.length ? `from ${item.from.join(", ")}` : "start", item.grounded ? `cited ${item.where}` : "inferred"].join(" · ");
-      ol.append(h("li", {},
-        h("button", { type: "button", class: page.selected === item.id ? "on" : "", onclick: () => page.focus(item.id), "aria-label": `${item.label}${path ? `, in ${path}` : ""}` }, item.label),
-        h("span", { class: "meta" }, meta)));
+    const g = page.graph;
+    box.append(h("h3", {}, `${g.title}: data flow in order`));
+    const info = new Map(toOutline(g).map((x) => [x.id, x]));
+    const byId = new Map(g.nodes.map((n) => [n.id, n]));
+    const parentOf = (n) => (n.parent && byId.has(n.parent) ? n.parent : null);
+    const kids = new Map();
+    for (const n of g.nodes) {
+      const p = parentOf(n);
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p).push(n);
     }
-    box.append(ol);
+    // The child of parent that is id or holds it, or null when id is elsewhere.
+    const under = (id, parent) => {
+      let n = byId.get(id);
+      while (n) {
+        if (parentOf(n) === parent) return n.id;
+        n = parentOf(n) ? byId.get(parentOf(n)) : null;
+      }
+      return null;
+    };
+    const ordered = (parent) => {
+      const list = kids.get(parent) || [];
+      const edges = [];
+      for (const e of g.edges) {
+        const a = under(e.from, parent);
+        const b = under(e.to, parent);
+        if (a && b && a !== b) edges.push({ from: a, to: b, kind: e.kind });
+      }
+      return topoOrder(list, edges).map((id) => byId.get(id));
+    };
+    const list = (parent) => {
+      const ol = h("ol", {});
+      for (const n of ordered(parent)) {
+        const it = info.get(n.id);
+        const parts = kids.get(n.id);
+        const from = it.from.length ? `from ${it.from.join(", ")}` : parent ? "" : "start";
+        const meta = [parts ? `Block · ${parts.length} parts` : it.category, from, it.grounded ? `cited ${it.where}` : "inferred"].filter(Boolean).join(" · ");
+        const li = h("li", { class: parts ? "block" : "" }, h("div", { class: "row" },
+          h("button", { type: "button", "data-id": n.id, "aria-current": page.selected === n.id ? "true" : null, onclick: () => page.focus(n.id) },
+            n.repeat ? `${n.label} ×${n.repeat}` : n.label),
+          h("span", { class: "meta" }, meta)));
+        if (parts) li.append(list(n.id));
+        ol.append(li);
+      }
+      return ol;
+    };
+    box.append(list(null));
+    if (keep) box.querySelector(`button[data-id="${CSS.escape(keep)}"]`)?.focus();
+  }
+
+  /** Mark the selected row in the text view without rebuilding it, so focus stays put. */
+  static markOutline() {
+    for (const b of document.querySelectorAll("#outline button[data-id]")) {
+      if (b.dataset.id === page.selected) b.setAttribute("aria-current", "true");
+      else b.removeAttribute("aria-current");
+    }
   }
 }
 
@@ -250,7 +442,10 @@ class Inspector {
     const empty = $("#inspector-empty");
     const body = $("#inspector-body");
     const d = id && page.nodeDetails(id);
+    const rail = $(".rail-right");
     if (!d) {
+      rail.classList.remove("has-node");
+      Sheet.close();
       empty.hidden = false;
       body.hidden = true;
       empty.querySelector("p").textContent = page.graph
@@ -258,12 +453,14 @@ class Inspector {
         : "Select a node once the graph is drawn to see its shapes and the passage it came from.";
       return;
     }
+    rail.classList.add("has-node");
     empty.hidden = true;
     body.hidden = false;
     body.replaceChildren();
     const cat = categoryOf(d.kind);
-    const color = CATEGORIES[cat].color;
     const isGroup = d.parts.length > 0;
+    // A block's own colour is a dark field tint; its tab is chalk so the label reads.
+    const color = isGroup || cat === "group" ? "var(--chalk-2)" : CATEGORIES[cat].color;
     const head = h("div", { class: "mod" },
       h("span", { class: "tab", style: `--c:${color}` }, isGroup ? "Block" : d.category),
       h("h3", { class: "ntitle" }, d.repeat ? `${d.label} ×${d.repeat}` : d.label),
@@ -274,6 +471,19 @@ class Inspector {
         icon(open ? "close" : "open"), open ? "Close this block" : `Open this block (${d.parts.length} parts)`));
     }
     body.append(head);
+
+    // The passage comes first: it is why the node can be trusted.
+    const src = h("div", { class: "mod" }, h("h4", {}, d.cited ? "Source passage" : "Nearest passage"));
+    let quote = null;
+    if (d.passage) {
+      quote = h("blockquote", { class: "passage" });
+      Inspector.marked(quote, d.passage, d.quote || "");
+      src.append(quote, h("p", { class: "cite" }, d.where || ""));
+    } else {
+      src.append(h("p", { class: "detail muted" }, "No passage was linked. Ask the assistant to find where the paper describes this."));
+    }
+    body.append(src);
+    if (d.detail) body.append(h("div", { class: "mod" }, h("h4", {}, "What it does"), h("p", { class: "detail" }, d.detail)));
 
     const rows = [];
     if (d.params) {
@@ -289,19 +499,23 @@ class Inspector {
       const tb = h("tbody");
       for (const [k, v] of rows) tb.append(h("tr", {}, h("th", { scope: "row" }, k), h("td", {}, v)));
       table.append(tb);
-      body.append(h("div", { class: "mod" }, h("h4", {}, "Shapes & parameters"), table));
+      // When the paper states no shape at all, the table stays folded.
+      if (rows.every(([, v]) => v === "—")) {
+        body.append(h("details", { class: "mod mod-fold" },
+          h("summary", {}, h("span", { class: "fold-h" }, "Shapes & parameters ", h("span", { class: "fold-note" }, "· not stated")), icon("chevron")),
+          table));
+      } else {
+        body.append(h("div", { class: "mod" }, h("h4", {}, "Shapes & parameters"), table));
+      }
     }
-    if (d.detail) body.append(h("div", { class: "mod" }, h("h4", {}, "What it does"), h("p", { class: "detail" }, d.detail)));
-
-    const src = h("div", { class: "mod" }, h("h4", {}, d.cited ? "Source passage" : "Nearest passage"));
-    if (d.passage) {
-      const q = h("blockquote", { class: "passage" });
-      Inspector.marked(q, d.passage, d.quote || "");
-      src.append(q, h("p", { class: "cite" }, d.where || ""));
-    } else {
-      src.append(h("p", { class: "detail muted" }, "No passage was linked. Ask the assistant to find where the paper describes this."));
-    }
-    body.append(src);
+    Sheet.open();
+    // A long passage scrolls; let keyboard users reach it.
+    requestAnimationFrame(() => {
+      if (quote && quote.scrollHeight > quote.clientHeight + 1) {
+        quote.tabIndex = 0;
+        quote.setAttribute("aria-label", "Source passage");
+      }
+    });
   }
 
   /** Put the passage in el with the quote marked, matching loosely across spaces and case. */
@@ -324,15 +538,31 @@ class Empty {
   static update() {
     const hasPaper = !!page.paper;
     const hasGraph = !!page.graph;
+    const needKey = Assistant.needsKey();
     $("#board-empty").hidden = hasGraph;
-    $("#legend").hidden = !hasGraph;
-    $("#step-paper").classList.toggle("done", hasPaper);
-    $("#draw-btn").disabled = !hasPaper;
-    $("#draw-hint").textContent = hasPaper ? `Ready: ${page.paper.title}` : "Add a paper first.";
+    $("#legend").hidden = !hasGraph || Board.textMode;
+    // Steps: the first one not done yet is the current one.
+    const steps = [["#step-paper", hasPaper], ["#step-key", !needKey], ["#step-draw", hasGraph]];
+    const current = steps.find(([, done]) => !done)?.[0];
+    for (const [sel, done] of steps) {
+      const li = $(sel);
+      li.classList.toggle("done", done);
+      li.classList.toggle("current", sel === current);
+      if (sel === current) li.setAttribute("aria-current", "step");
+      else li.removeAttribute("aria-current");
+    }
+    const draw = $("#draw-btn");
+    const setup = hasPaper && needKey;
+    draw.disabled = !hasPaper;
+    draw.classList.toggle("needs-key", setup);
+    $("#draw-label").textContent = setup ? "Add your AI key to draw" : "Draw the data flow";
+    draw.querySelector("use").setAttribute("href", setup ? "#i-settings" : "#i-chalk");
+    const hint = $("#draw-hint");
+    hint.classList.toggle("warn", setup);
+    hint.textContent = !hasPaper ? "Add a paper first." : setup ? `Paper ready: ${page.paper.title}. Next, add your key in AI model settings.` : `Ready: ${page.paper.title}`;
     $("#empty-title").textContent = hasPaper ? "Ready to draw" : "Put a paper on the board";
-    const keyStep = $("#step-key");
-    keyStep.classList.toggle("done", !Assistant.needsKey());
-    $("#examples-empty-h").textContent = Assistant.needsKey() ? "No key? Open an example" : "Or open an example";
+    $("#examples-empty-h").textContent = needKey ? "No key? Open an example" : "Or open an example";
+    Examples.rail();
   }
 }
 
@@ -361,30 +591,32 @@ class PaperInput {
       const input = $("#paper-link");
       const value = input.value.trim();
       if (!value) {
-        Side.error("Paste an arXiv link or id, or a PDF link.");
+        Side.error("Paste an arXiv link or id, or a PDF link.", { field: "link" });
         input.focus();
         return;
       }
-      $("#paper-error").hidden = true;
+      Side.clearError();
       const button = $("#link-load");
       button.disabled = true;
       try {
         const r = await page.loadLink(value);
         if (r.ok) input.value = "";
-        else Side.error(r.reason);
+        else Side.error(r.reason, { field: "link" });
       } catch (error) {
         console.error(error);
-        Side.error("That paper could not be read. If it is a scanned PDF, paste the text instead.");
+        Side.error("That paper could not be read. If it is a scanned PDF, paste the text instead.", { field: "link" });
       } finally {
         button.disabled = false;
       }
+    });
+    $("#paper-link").addEventListener("input", () => {
+      if ($("#paper-link").getAttribute("aria-invalid")) Side.clearError();
     });
     $("#paper-remove").addEventListener("click", () => page.clearPaper());
   }
 
   static async load(file) {
-    Side.error("");
-    $("#paper-error").hidden = true;
+    Side.clearError();
     const busy = Busy.show(`Reading ${file.name}…`);
     try {
       const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
@@ -457,6 +689,17 @@ class Assistant {
     Assistant.engine = engine;
     Empty.update();
     trace.addEventListener("event", (ev) => Assistant.onTrace(ev.detail));
+    // The list of website actions is detail for the curious: it lives in Agent trace.
+    const actions = document.querySelector("#agent-app .ns-action-status");
+    const traceBox = document.querySelector(".assistant-trace");
+    if (actions && traceBox) traceBox.insertBefore(actions, traceBox.querySelector('[data-ns-slot="agents"]'));
+    // The conversation scrolls: keyboard users need to reach it.
+    const msgs = $("#ns-msgs");
+    if (msgs && !msgs.hasAttribute("tabindex")) {
+      msgs.tabIndex = 0;
+      msgs.setAttribute("role", "region");
+      msgs.setAttribute("aria-label", "Conversation");
+    }
     // The key can be saved at any time in the settings panel.
     $("#model-settings").addEventListener("click", () => setTimeout(Empty.update, 400));
   }
@@ -514,11 +757,13 @@ class Assistant {
     }
     if (Assistant.needsKey()) {
       $("#model-settings").open = true;
+      Board.prefetch();
       $("#model-settings").scrollIntoView({ block: "nearest" });
-      $("#draw-hint").textContent = "Add your AI provider key in AI model settings, then press Draw again.";
+      $("#draw-hint").textContent = "Add your key in AI model settings and select Save and start. Then press Draw the data flow.";
       document.querySelector("#ns-key")?.focus();
       return;
     }
+    Board.prefetch();
     input.value = text;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     send.click();
@@ -566,17 +811,70 @@ class Exporter {
 
 /** A short note on the board, such as "Opened from a shared link". */
 class Note {
+  static shownAt = 0;
   static show(text, { example = false } = {}) {
     $("#board-note-text").textContent = text;
     $("#board-note > .icon use").setAttribute("href", example ? "#i-chalk" : "#i-link");
     $("#board-note").hidden = false;
+    Note.shownAt = performance.now();
+    Board.insets();
     announce(text);
   }
   static hide() {
+    if ($("#board-note").hidden) return;
     $("#board-note").hidden = true;
+    Board.insets();
+  }
+  /** The note has done its job once the visitor pans, zooms or selects. */
+  static settle() {
+    if (!$("#board-note").hidden && performance.now() - Note.shownAt > 1200) Note.hide();
   }
   static start() {
-    $("#board-note-close").addEventListener("click", Note.hide);
+    $("#board-note-close").addEventListener("click", () => {
+      Note.hide();
+      $("#board").focus({ preventScroll: true });
+    });
+    $("#cy").addEventListener("pointerdown", Note.settle);
+    $("#cy").addEventListener("wheel", Note.settle, { passive: true });
+  }
+}
+
+/** On a phone the inspector opens as a bottom sheet over the board when a node is selected. */
+class Sheet {
+  static returnTo = null;
+  static open() {
+    const ins = $("#inspector");
+    if (!NARROW.matches) return;
+    if (!ins.classList.contains("sheet")) {
+      Sheet.returnTo = document.activeElement;
+      ins.classList.add("sheet");
+    }
+    ins.scrollTop = 0;
+    ins.focus({ preventScroll: true });
+    const id = page.selected;
+    setTimeout(() => Board.reveal(id), 320);
+  }
+  static close() {
+    const ins = $("#inspector");
+    if (!ins.classList.contains("sheet")) return;
+    const hadFocus = ins.contains(document.activeElement);
+    ins.classList.remove("sheet");
+    const back = Sheet.returnTo;
+    Sheet.returnTo = null;
+    if (hadFocus) (back && back !== document.body && document.contains(back) ? back : $("#board")).focus({ preventScroll: true });
+  }
+  static start() {
+    $("#sheet-close").addEventListener("click", () => page.select(null));
+    $("#inspector").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("#inspector").classList.contains("sheet")) {
+        e.preventDefault();
+        page.select(null);
+      }
+    });
+    NARROW.addEventListener("change", () => {
+      if (!NARROW.matches) Sheet.close();
+      else if (page.selected) Sheet.open();
+    });
   }
 }
 
@@ -585,9 +883,11 @@ class Note {
  * rail. Each opens a share link with the example marker; see examples.js.
  */
 class Examples {
+  static list = [];
   static async start() {
     const list = await loadExamples();
     if (!list.length) return;
+    Examples.list = list;
     const base = Share.base();
     const fill = (ul, make) => {
       ul.replaceChildren();
@@ -600,11 +900,30 @@ class Examples {
       return ul.children.length > 0;
     };
     $("#examples-empty").hidden = !fill($("#examples-empty .examples-list"), (href, e, id) =>
-      h("a", { class: "example", href, "aria-label": `${e.title}, arXiv ${id}: open the example drawing` },
-        h("span", { class: "ex-title" }, e.title), h("span", { class: "ex-id" }, `arXiv:${id}`)));
-    $("#examples-rail").hidden = !fill($("#examples-rail .rail-examples-list"), (href, e, id) =>
-      h("a", { href, "aria-label": `${e.short || e.title}, arXiv ${id}: open the example drawing of ${e.title}` }, e.short || e.title, " ", h("span", { class: "ex-id" }, id)));
+      h("a", { class: "example", href, onpointerenter: Board.prefetch, onfocus: Board.prefetch },
+        h("span", { class: "ex-title" }, e.title), h("span", { class: "visually-hidden" }, ", "), h("span", { class: "ex-id" }, `arXiv:${id}`)));
     Empty.update();
+  }
+
+  /**
+   * The board lists the examples while it is empty. Once a drawing is up, the paper rail
+   * keeps a compact list of the other examples.
+   */
+  static rail() {
+    const box = $("#examples-rail");
+    const base = Share.base();
+    const current = page.paperLink?.kind === "arxiv" ? page.paperLink.id : null;
+    const ul = box.querySelector("ul");
+    ul.replaceChildren();
+    if (page.paper && page.graph) {
+      for (const e of Examples.list) {
+        const id = e.arxiv.replace(/v\d+$/, "");
+        if (id === current) continue;
+        const href = exampleUrl(base, e, e.graphText);
+        if (href) ul.append(h("li", {}, h("a", { href, title: e.title }, e.short || e.title)));
+      }
+    }
+    box.hidden = !ul.children.length;
   }
 }
 
@@ -717,8 +1036,9 @@ class Share {
       }
     }
     Share.opening = true;
+    Board.prefetch();
     try {
-      $("#paper-error").hidden = true;
+      Side.clearError();
       let r;
       try {
         r = await page.loadLink(arxiv);
@@ -938,9 +1258,10 @@ page.ui = {
   },
   select: (id, { center } = {}) => {
     Board.view?.select(id, { center });
+    if (id) Note.settle();
     Inspector.show(id);
     Side.crumbs();
-    if (Board.textMode) Side.outline();
+    if (Board.textMode) Side.markOutline();
   },
   expand: ({ focus } = {}) => {
     Board.wipeTo(focus);
@@ -959,6 +1280,12 @@ Board.start();
 PaperInput.start();
 Exporter.start();
 Note.start();
+Sheet.start();
+$("#skip-link").addEventListener("click", (e) => {
+  e.preventDefault();
+  const target = Board.textMode && !$("#outline").hidden ? $("#outline") : $("#board");
+  target.focus();
+});
 ChatLinks.start();
 Side.levels();
 Empty.update();

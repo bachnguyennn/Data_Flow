@@ -1,7 +1,165 @@
 // graph-view.js — draws the data-flow graph on the board with Cytoscape and ELK.
-// Uses the vendored globals window.cytoscape and window.ELK.
+// The vendored libraries load on first use (loadGraphLibs), and ELK lays out in a Web
+// Worker so a large graph does not freeze the page.
 
 import { CATEGORIES, categoryOf, topoOrder } from "./graph-model.js";
+
+const VENDOR = new URL("../vendor/", import.meta.url);
+const vendorUrl = (file) => new URL(file, VENDOR).href;
+
+// Zoom for a first view: labels stay at least 11px on screen (14px * 0.8), and the view
+// never zooms past COMFORT_ZOOM just to fill the width.
+const NODE_FONT = 14;
+const READABLE_ZOOM = 0.8;
+const COMFORT_ZOOM = 0.9;
+const MAX_FIT_ZOOM = 1.25;
+
+/**
+ * Load one vendored classic script, or wait for a tag already on the page.
+ *
+ * :param file: The file name in vendor/.
+ * :param ready: Returns true once the script's global exists.
+ * :return: A promise that settles when ready() is true.
+ */
+function addScript(file, ready) {
+  if (ready()) return Promise.resolve();
+  const src = vendorUrl(file);
+  let el = [...document.scripts].find((s) => s.src === src);
+  const fresh = !el;
+  if (fresh) {
+    el = document.createElement("script");
+    el.src = src;
+    el.async = false;
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => fail(new Error(`${file} took too long to load`)), 60000);
+    const done = () => {
+      clearTimeout(timer);
+      if (ready()) resolve();
+      else fail(new Error(`${file} loaded but did not start`));
+    };
+    function fail(error) {
+      clearTimeout(timer);
+      if (fresh) el.remove();
+      reject(error);
+    }
+    el.addEventListener("load", done, { once: true });
+    el.addEventListener("error", () => fail(new Error(`Could not load ${file}`)), { once: true });
+    if (fresh) document.head.append(el);
+  });
+}
+
+/**
+ * Runs ELK layouts in a Web Worker (vendor/elk-worker.min.js), or on the page when the
+ * worker cannot start: the browser has no Worker, the policy blocks it, or the file fails.
+ */
+class LayoutEngine {
+  constructor() {
+    this.mode = null;
+    this.elk = null;
+    this.broken = null;
+    this.ApiELK = window.ELK;
+    try {
+      this._startWorker();
+    } catch (error) {
+      console.warn("Layout worker unavailable; laying out on the page.", error);
+      this.mode = null;
+    }
+  }
+
+  _startWorker() {
+    if (typeof Worker !== "function") throw new Error("No Worker in this browser");
+    let fail;
+    this.broken = new Promise((_, reject) => { fail = reject; });
+    this.broken.catch(() => {});
+    const workerUrl = vendorUrl("elk-worker.min.js");
+    this.elk = new this.ApiELK({
+      workerFactory: () => {
+        const worker = new Worker(workerUrl);
+        const onError = (event) => {
+          event.preventDefault?.();
+          fail(Object.assign(new Error(event.message || "The layout worker failed"), { workerFailed: true }));
+        };
+        worker.addEventListener("error", onError);
+        worker.addEventListener("messageerror", onError);
+        return worker;
+      },
+    });
+    this.mode = "worker";
+  }
+
+  async _toPage() {
+    try {
+      this.elk?.terminateWorker?.();
+    } catch {
+      // Already gone.
+    }
+    this.elk = null;
+    this.broken = null;
+    // elk.bundled.js carries its own in-page worker; elk-api.js alone needs a real one.
+    let ELK = window.ELK;
+    try {
+      this.elk = new ELK();
+    } catch {
+      const api = window.ELK;
+      await addScript("elk.bundled.js", () => window.ELK && window.ELK !== api);
+      ELK = window.ELK;
+      this.elk = new ELK();
+    }
+    this.mode = "main";
+  }
+
+  /**
+   * Lay out one ELK graph.
+   *
+   * :param graph: The ELK JSON graph.
+   * :return: The laid-out graph.
+   */
+  async layout(graph) {
+    if (this.mode === "worker") {
+      try {
+        return await Promise.race([this.elk.layout(graph), this.broken]);
+      } catch (error) {
+        if (!error || !error.workerFailed) throw error;
+        console.warn("Layout worker failed; laying out on the page.", error);
+        await this._toPage();
+      }
+    }
+    if (this.mode !== "main") await this._toPage();
+    return this.elk.layout(graph);
+  }
+}
+
+let libsPromise = null;
+let engine = null;
+
+/**
+ * Load Cytoscape and ELK once. Safe to call many times, and works when the page already
+ * has the script tags. Scripts load from vendor/, so script-src 'self' is enough.
+ *
+ * :return: A promise for {layout: "worker" | "main"} once window.cytoscape and window.ELK exist.
+ */
+export function loadGraphLibs() {
+  if (!libsPromise) {
+    libsPromise = (async () => {
+      await Promise.all([
+        addScript("cytoscape.min.js", () => typeof window.cytoscape === "function"),
+        addScript("elk-api.js", () => typeof window.ELK === "function"),
+      ]);
+      if (!engine) engine = new LayoutEngine();
+      return graphLibsStatus();
+    })().catch((error) => {
+      libsPromise = null;
+      throw error;
+    });
+  }
+  return libsPromise;
+}
+
+/** Which libraries are ready and where ELK runs: {loaded, layout: "worker" | "main" | null}. */
+export function graphLibsStatus() {
+  return { loaded: Boolean(engine && window.cytoscape), layout: engine ? engine.mode || "main" : null };
+}
 
 const SLATE = "#26352F";
 const CHALK = "#ECEEE6";
@@ -24,7 +182,7 @@ function hatch(color) {
 }
 
 function measure(label) {
-  return Math.max(118, Math.min(260, Math.round(label.length * 7.4 + 40)));
+  return Math.max(118, Math.min(272, Math.round(label.length * 8 + 40)));
 }
 
 function reducedMotion() {
@@ -39,8 +197,22 @@ export class GraphView {
   constructor(container, handlers = {}) {
     this.container = container;
     this.handlers = handlers;
-    this.elk = new window.ELK();
     this.fieldOf = new Map();
+    this.cy = null;
+    this.order = [];
+    this.insets = {};
+    // Before the libraries load, the view waits for them; render awaits this.ready.
+    if (engine && typeof window.cytoscape === "function") {
+      this._init();
+      this.ready = Promise.resolve(this);
+    } else {
+      this.ready = loadGraphLibs().then(() => this._init() || this);
+    }
+  }
+
+  _init() {
+    if (this.cy) return;
+    const container = this.container;
     this.cy = window.cytoscape({
       container,
       minZoom: 0.15,
@@ -61,7 +233,7 @@ export class GraphView {
     const nodeBase = {
       label: "data(display)",
       "font-family": FONT,
-      "font-size": 13,
+      "font-size": NODE_FONT,
       "font-weight": 600,
       color: "#17221D",
       "text-valign": "center",
@@ -120,7 +292,7 @@ export class GraphView {
           "border-width": 0,
           padding: 30,
           color: "data(fieldInk)",
-          "font-size": 11.5,
+          "font-size": 12.5,
           "font-weight": 700,
           "text-transform": "uppercase",
           "text-valign": "top",
@@ -148,7 +320,7 @@ export class GraphView {
           "curve-style": "bezier",
           label: "data(shape)",
           "font-family": MONO,
-          "font-size": 10.5,
+          "font-size": 11.5,
           color: MUTED,
           "text-background-color": SLATE,
           "text-background-opacity": 1,
@@ -179,8 +351,8 @@ export class GraphView {
       const cat = CATEGORIES[categoryOf(n.kind)] || CATEGORIES.other;
       const field = this._fieldFor(n, view.nodes);
       let display = n.repeat ? `${n.label} ×${n.repeat}` : n.label;
-      if (n.collapsed) display += `\n${n.childCount} parts · open`;
-      const w = n.compound ? 10 : measure(n.collapsed ? `${display.split("\n")[0]}  ` : display);
+      if (n.collapsed) display += `\n${n.childCount} parts · select to open`;
+      const w = n.compound ? 10 : measure(n.collapsed ? display.split("\n").reduce((x, y) => (y.length > x.length ? y : x), "") + "  " : display);
       const nested = n.compound && n.parent && view.nodes.some((x) => x.id === n.parent && x.compound);
       const classes = [n.compound ? "compound" : "", nested ? "nested" : "", n.collapsed ? "collapsed" : "", !n.compound && !n.collapsed && !n.grounded ? "inferred" : ""].filter(Boolean).join(" ");
       els.push({
@@ -221,7 +393,7 @@ export class GraphView {
       const node = { id: el.data.id };
       if (children.length) {
         node.children = children.map(build);
-        node.layoutOptions = { "elk.padding": "[top=34,left=30,bottom=30,right=30]" };
+        node.layoutOptions = { "elk.padding": "[top=36,left=24,bottom=24,right=24]" };
       } else {
         node.width = el.data.w;
         node.height = el.data.h;
@@ -234,9 +406,12 @@ export class GraphView {
         "elk.algorithm": "layered",
         "elk.direction": "DOWN",
         "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-        "elk.layered.spacing.nodeNodeBetweenLayers": "54",
-        "elk.spacing.nodeNode": "40",
-        "elk.layered.spacing.edgeNodeBetweenLayers": "24",
+        // Top-down stays: nodes are wide and short, so a left-to-right flow of the same
+        // graph is 4 to 8 times wider than tall. Spacing is a little tighter than ELK's
+        // look-alike defaults but keeps room for the tensor-shape labels between layers.
+        "elk.layered.spacing.nodeNodeBetweenLayers": "46",
+        "elk.spacing.nodeNode": "32",
+        "elk.layered.spacing.edgeNodeBetweenLayers": "16",
         "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
         "elk.layered.crossingMinimization.semiInteractive": "true",
         "elk.edgeRouting": "SPLINES",
@@ -244,7 +419,8 @@ export class GraphView {
       children: (kids.get("__root") || []).map(build),
       edges: view.edges.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
     };
-    const out = await this.elk.layout(root);
+    await loadGraphLibs();
+    const out = await engine.layout(root);
     const pos = new Map();
     const walk = (node, ox, oy) => {
       for (const c of node.children || []) {
@@ -266,9 +442,11 @@ export class GraphView {
     // A newer render cancels an older one that is still laying out or drawing on.
     this.token = (this.token || 0) + 1;
     const token = this.token;
+    await this.ready;
     const els = this._elements(view);
     const pos = await this._layout(view, els);
     if (token !== this.token) return;
+    this.order = topoOrder(view.nodes.filter((n) => !n.compound), view.edges);
     const cy = this.cy;
     cy.elements().stop(true, false);
     const pan = cy.pan();
@@ -283,7 +461,7 @@ export class GraphView {
     // Compound labels sit top-left inside their field, clear of edges entering at the top centre.
     cy.nodes(".compound").forEach((n) => {
       const text = String(n.data("display")).toUpperCase();
-      const textW = Math.min(text.length * 8.2, n.width() - 28);
+      const textW = Math.min(text.length * 8.9, n.width() - 28);
       n.style("text-margin-x", -(n.width() / 2) + textW / 2 + 16);
     });
     if (keepViewport) cy.viewport({ zoom, pan });
@@ -293,8 +471,7 @@ export class GraphView {
 
   async _drawOn(view, token) {
     const cy = this.cy;
-    const leaves = view.nodes.filter((n) => !n.compound);
-    const order = topoOrder(leaves, view.edges);
+    const order = this.order;
     cy.elements().style("opacity", 0);
     cy.nodes(".compound").animate({ style: { opacity: 1 } }, { duration: 260, easing: "ease-out-cubic" });
     const step = Math.max(18, Math.min(70, 1400 / Math.max(1, order.length)));
@@ -332,39 +509,124 @@ export class GraphView {
     cy.edges().removeClass("drawing");
   }
 
-  /** Fit the graph into the board, clear of the toolbar above and the legend below. */
-  fit() {
+  /**
+   * Set what covers the board's edges (toolbar and note above, legend below), in px from
+   * each edge, margin included. fit and fitAll keep the graph inside the rest. Missing keys
+   * keep their current value; pass null to go back to the defaults.
+   *
+   * :param insets: {top, bottom, left, right}, or null.
+   */
+  setInsets(insets) {
+    if (!insets) {
+      this.insets = {};
+      return;
+    }
+    for (const key of ["top", "bottom", "left", "right"]) {
+      const v = Number(insets[key]);
+      if (insets[key] !== undefined && Number.isFinite(v) && v >= 0) this.insets[key] = v;
+    }
+  }
+
+  /** The free part of the board in rendered px: {x, y, w, h}. */
+  _area() {
     const cy = this.cy;
-    if (!cy.elements().length) return;
     const W = cy.width();
     const H = cy.height();
-    const top = 64;
-    const bottom = W < 700 ? 120 : 92;
-    const side = 32;
+    const i = { top: 64, bottom: W < 700 ? 120 : 92, left: 32, right: 32, ...this.insets };
+    const area = { x: i.left, y: i.top, w: W - i.left - i.right, h: H - i.top - i.bottom };
+    // A board too small for its overlays still shows the graph, under them.
+    if (area.w < 120) Object.assign(area, { x: 8, w: Math.max(1, W - 16) });
+    if (area.h < 120) Object.assign(area, { y: 8, h: Math.max(1, H - 16) });
+    return area;
+  }
+
+  _box() {
+    const cy = this.cy;
+    if (!cy || !cy.elements().length) return null;
     const bb = cy.elements().boundingBox({ includeLabels: true });
-    const zoom = Math.max(cy.minZoom(), Math.min(1.25, (W - side * 2) / bb.w, (H - top - bottom) / bb.h));
-    cy.viewport({
+    return bb.w > 0 && bb.h > 0 ? bb : null;
+  }
+
+  _go(viewport, animate) {
+    const cy = this.cy;
+    cy.stop(true, false);
+    if (animate && !reducedMotion()) cy.animate({ ...viewport, duration: 320, easing: "ease-out-cubic" });
+    else cy.viewport(viewport);
+  }
+
+  /**
+   * The first view of a drawing, readable by default. When the whole graph fits with labels
+   * at least 11px on screen, it shows the whole graph. Otherwise it fits the width (between
+   * READABLE_ZOOM and COMFORT_ZOOM) and pins the top, where the data flow starts, so the
+   * visitor pans down the flow. A graph wider than the board at that zoom is centred on the
+   * flow's first node.
+   *
+   * :param options: {animate} to glide there.
+   * :return: The zoom chosen, or null with nothing drawn.
+   */
+  fit({ animate = false } = {}) {
+    const bb = this._box();
+    if (!bb) return null;
+    const a = this._area();
+    const all = Math.min(MAX_FIT_ZOOM, a.w / bb.w, a.h / bb.h);
+    if (all >= READABLE_ZOOM) return this.fitAll({ animate });
+    const zoom = Math.max(READABLE_ZOOM, Math.min(COMFORT_ZOOM, a.w / bb.w));
+    let x;
+    if (bb.w * zoom <= a.w) x = a.x + (a.w - bb.w * zoom) / 2 - bb.x1 * zoom;
+    else {
+      // Centre what shows first: the nodes in the top screenful, or else the flow's first node.
+      const bottom = bb.y1 + a.h / zoom;
+      const seen = this.cy.nodes().filter((n) => !n.isParent() && n.boundingBox().y1 < bottom);
+      const sb = seen.length ? seen.boundingBox({ includeLabels: true }) : null;
+      const start = this.order.length ? this.cy.getElementById(this.order[0]) : null;
+      let cx = (bb.x1 + bb.x2) / 2;
+      if (sb && sb.w * zoom <= a.w) cx = (sb.x1 + sb.x2) / 2;
+      else if (start && start.length) cx = start.position().x;
+      x = a.x + a.w / 2 - cx * zoom;
+      x = Math.min(a.x - bb.x1 * zoom, Math.max(a.x + a.w - bb.x2 * zoom, x));
+    }
+    this._go({ zoom, pan: { x, y: a.y - bb.y1 * zoom } }, animate);
+    return zoom;
+  }
+
+  /**
+   * Show the whole graph, however small (the toolbar's Fit button).
+   *
+   * :param options: {animate} to glide there.
+   * :return: The zoom chosen, or null with nothing drawn.
+   */
+  fitAll({ animate = false } = {}) {
+    const bb = this._box();
+    if (!bb) return null;
+    const cy = this.cy;
+    const a = this._area();
+    const zoom = Math.max(cy.minZoom(), Math.min(MAX_FIT_ZOOM, a.w / bb.w, a.h / bb.h));
+    this._go({
       zoom,
-      pan: { x: (W - bb.w * zoom) / 2 - bb.x1 * zoom, y: top + (H - top - bottom - bb.h * zoom) / 2 - bb.y1 * zoom },
-    });
+      pan: { x: a.x + (a.w - bb.w * zoom) / 2 - bb.x1 * zoom, y: a.y + (a.h - bb.h * zoom) / 2 - bb.y1 * zoom },
+    }, animate);
+    return zoom;
   }
 
   zoomBy(factor) {
     const cy = this.cy;
+    if (!cy) return;
     const box = this.container.getBoundingClientRect();
     cy.zoom({ level: cy.zoom() * factor, renderedPosition: { x: box.width / 2, y: box.height / 2 } });
   }
 
   clear() {
-    this.cy.elements().remove();
+    this.token = (this.token || 0) + 1;
+    this.cy?.elements().remove();
   }
 
   resize() {
-    this.cy.resize();
+    this.cy?.resize();
   }
 
   select(id, { center = false } = {}) {
     const cy = this.cy;
+    if (!cy) return;
     cy.elements().unselect();
     cy.elements().removeClass("faded");
     if (!id) return;
@@ -378,6 +640,7 @@ export class GraphView {
 
   /** Light the nodes citing a passage or section; pass an empty list to clear. */
   light(ids) {
+    if (!this.cy) return;
     this.cy.nodes().removeClass("lit");
     for (const id of ids) this.cy.getElementById(id).addClass("lit");
   }
@@ -404,7 +667,7 @@ export class GraphView {
     sorted.filter(".compound").forEach((n) => {
       const b = n.boundingBox({ includeLabels: false });
       parts.push(`<rect x="${tx(b.x1)}" y="${ty(b.y1)}" width="${b.w.toFixed(1)}" height="${b.h.toFixed(1)}" rx="14" fill="${n.hasClass("nested") ? n.data("nestFill") : n.data("fieldFill")}"/>`);
-      parts.push(`<text x="${tx(b.x1 + 16)}" y="${ty(b.y1 + 22)}" text-anchor="start" font-size="11.5" font-weight="700" fill="${n.data("fieldInk")}">${esc(n.data("display").toUpperCase())}</text>`);
+      parts.push(`<text x="${tx(b.x1 + 16)}" y="${ty(b.y1 + 22)}" text-anchor="start" font-size="12.5" font-weight="700" fill="${n.data("fieldInk")}">${esc(n.data("display").toUpperCase())}</text>`);
     });
     cy.edges().forEach((e) => {
       const s = e.sourceEndpoint();
@@ -415,7 +678,7 @@ export class GraphView {
       parts.push(`<path d="${d}" fill="none" stroke="${CHALK}" stroke-width="2"${dash} marker-end="url(#a)"/>`);
       if (e.data("shape")) {
         const m = e.midpoint();
-        parts.push(`<text x="${tx(m.x)}" y="${ty(m.y)}" text-anchor="middle" dominant-baseline="middle" font-family="Atkinson Hyperlegible Mono, monospace" font-size="10.5" fill="${MUTED}" stroke="${SLATE}" stroke-width="4" paint-order="stroke">${esc(e.data("shape"))}</text>`);
+        parts.push(`<text x="${tx(m.x)}" y="${ty(m.y)}" text-anchor="middle" dominant-baseline="middle" font-family="Atkinson Hyperlegible Mono, monospace" font-size="11.5" fill="${MUTED}" stroke="${SLATE}" stroke-width="4" paint-order="stroke">${esc(e.data("shape"))}</text>`);
       }
     });
     sorted.not(".compound").forEach((n) => {
@@ -429,8 +692,8 @@ export class GraphView {
       const lines = String(n.data("display")).split("\n");
       const c = n.position();
       lines.forEach((line, i) => {
-        const y = c.y + (i - (lines.length - 1) / 2) * 16;
-        parts.push(`<text x="${tx(c.x)}" y="${ty(y)}" text-anchor="middle" dominant-baseline="middle" font-size="13" font-weight="600" fill="${inferred || collapsed ? (collapsed ? n.data("fieldInk") : CHALK) : "#17221D"}">${esc(line)}</text>`);
+        const y = c.y + (i - (lines.length - 1) / 2) * 17;
+        parts.push(`<text x="${tx(c.x)}" y="${ty(y)}" text-anchor="middle" dominant-baseline="middle" font-size="${NODE_FONT}" font-weight="600" fill="${inferred || collapsed ? (collapsed ? n.data("fieldInk") : CHALK) : "#17221D"}">${esc(line)}</text>`);
       });
     });
     parts.push("</svg>");

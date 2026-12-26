@@ -10,12 +10,11 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/atkinson-hyperlegible-next-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
-  <script src="vendor/cytoscape.min.js" defer></script>
-  <script src="vendor/elk.bundled.js" defer></script>
   <script type="module" src="js/main.js"></script>
   <script type="module" src="site.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#board" id="skip-link">Skip to graph</a>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
     <defs>
       <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 14v4.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V14"/></symbol>
@@ -39,7 +38,7 @@
   </svg>
 
   <header class="top">
-    <a class="wordmark" href="./" aria-label="Data Flow home">Data<span aria-hidden="true">·</span>Flow</a>
+    <h1 class="wordmark-h"><a class="wordmark" href="./">Data<span aria-hidden="true">·</span><span class="visually-hidden">&nbsp;</span>Flow</a></h1>
     <p class="paper-title" id="paper-title">No paper yet</p>
     <ul class="agents" id="agent-chips" aria-label="Agents">
       <li class="chip" data-agent="dataflow_guide"><span class="dot" aria-hidden="true"></span>Guide</li>
@@ -73,10 +72,11 @@
         <form class="link-form" id="link-form" novalidate>
           <label for="paper-link">Or paste a link</label>
           <div class="link-row">
-            <input id="paper-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="arxiv.org/abs/1706.03762">
+            <input id="paper-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="arxiv.org/abs/1706.03762" aria-describedby="link-help">
             <button type="submit" class="btn btn-ghost btn-s" id="link-load">Load</button>
           </div>
-          <p class="link-help">arXiv links or ids, or a PDF link whose site allows it.</p>
+          <p class="paper-error" id="paper-error" role="alert" hidden></p>
+          <p class="link-help" id="link-help">arXiv links or ids, or a PDF link whose site allows it.</p>
         </form>
         <details class="paste">
           <summary>Paste the text instead</summary>
@@ -85,17 +85,16 @@
           <button type="button" class="btn btn-ghost" id="paste-load">Use this text</button>
         </details>
         <button type="button" class="linkish" id="sample-btn">Or try a sample: a short Transformer summary</button>
-        <div class="rail-examples" id="examples-rail" hidden>
-          <p id="examples-rail-h">Or open an example drawing, prepared in advance:</p>
-          <ul class="rail-examples-list" aria-labelledby="examples-rail-h"></ul>
-        </div>
       </div>
       <div id="paper-card" class="paper-card" hidden>
         <svg class="icon icon-l"><use href="#i-file"/></svg>
         <div><strong id="paper-name"></strong><span id="paper-meta"></span><a id="paper-link-out" class="paper-link" href="#" target="_blank" rel="noopener noreferrer" hidden>View on arXiv</a></div>
         <button type="button" class="icon-btn" id="paper-remove" aria-label="Remove this paper"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
-      <p class="paper-error" id="paper-error" role="alert" hidden></p>
+      <nav class="rail-examples" id="examples-rail" aria-labelledby="examples-rail-h" hidden>
+        <p id="examples-rail-h">Other example drawings</p>
+        <ul class="rail-examples-list"></ul>
+      </nav>
 
       <h2 class="rail-h rail-h-gap">Sections cited</h2>
       <ul class="sections" id="sections"><li class="muted">Appears once the graph is drawn.</li></ul>
@@ -104,16 +103,21 @@
       <div class="levels" id="levels" role="radiogroup" aria-labelledby="level-heading"></div>
     </aside>
 
-    <section class="board" id="board" aria-labelledby="board-title">
+    <section class="board" id="board" aria-labelledby="board-title" tabindex="-1">
       <h2 class="visually-hidden" id="board-title">Data-flow graph</h2>
       <div class="board-bar">
         <p class="crumbs" id="crumbs">Board</p>
         <div class="tools" role="toolbar" aria-label="Graph view">
-          <button type="button" class="tool" id="undo-btn" disabled><svg class="icon"><use href="#i-undo"/></svg>Undo drawing</button>
+          <button type="button" class="tool" id="undo-btn" disabled><svg class="icon"><use href="#i-undo"/></svg><span>Undo drawing</span></button>
           <button type="button" class="tool" id="view-btn" aria-pressed="false"><svg class="icon"><use href="#i-list"/></svg><span>Text view</span></button>
           <button type="button" class="tool icon-only" id="fit-btn" aria-label="Fit graph to board"><svg class="icon"><use href="#i-fit"/></svg></button>
           <button type="button" class="tool icon-only" id="zoom-out" aria-label="Zoom out"><svg class="icon"><use href="#i-minus"/></svg></button>
           <button type="button" class="tool icon-only" id="zoom-in" aria-label="Zoom in"><svg class="icon"><use href="#i-plus"/></svg></button>
+        </div>
+        <div class="board-note" id="board-note" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg>
+          <p id="board-note-text"></p>
+          <button type="button" class="icon-btn" id="board-note-close" aria-label="Dismiss this note"><svg class="icon"><use href="#i-x"/></svg></button>
         </div>
       </div>
       <div class="cy" id="cy" aria-hidden="true"></div>
@@ -124,11 +128,11 @@
         <svg class="icon icon-xl"><use href="#i-chalk"/></svg>
         <h3 id="empty-title">Put a paper on the board</h3>
         <ol class="steps">
-          <li id="step-paper"><span>1</span><p>Add a paper on the left: a PDF, an arXiv link, pasted text, or the sample.</p></li>
-          <li id="step-key"><span>2</span><p>Add your AI provider key once, in <em>AI model settings</em> on the right.</p></li>
+          <li id="step-paper"><span>1</span><p>Add a paper under <em>Paper</em>: a PDF, an arXiv link, pasted text, or the sample.</p></li>
+          <li id="step-key"><span>2</span><p>Add your AI provider key once, in <em>AI model settings</em>.</p></li>
           <li id="step-draw"><span>3</span><p>Draw the data flow. Every node cites the passage it came from.</p></li>
         </ol>
-        <button type="button" class="btn btn-chalk" id="draw-btn" disabled><svg class="icon"><use href="#i-chalk"/></svg>Draw the data flow</button>
+        <button type="button" class="btn btn-chalk" id="draw-btn" disabled><svg class="icon"><use href="#i-chalk"/></svg><span id="draw-label">Draw the data flow</span></button>
         <p class="hint" id="draw-hint">Add a paper first.</p>
         <div class="examples" id="examples-empty" hidden>
           <h4 class="examples-h" id="examples-empty-h">No key? Open an example</h4>
@@ -136,19 +140,18 @@
           <ul class="examples-list" aria-labelledby="examples-empty-h"></ul>
         </div>
       </div>
-      <div class="board-note" id="board-note" hidden>
-        <svg class="icon"><use href="#i-link"/></svg>
-        <p id="board-note-text"></p>
-        <button type="button" class="icon-btn" id="board-note-close" aria-label="Dismiss this note"><svg class="icon"><use href="#i-x"/></svg></button>
-      </div>
       <div class="board-busy" id="board-busy" hidden role="status"><span class="pulse" aria-hidden="true"></span><span id="busy-text">Reading the paper…</span></div>
 
       <ul class="legend" id="legend" aria-label="Legend"></ul>
     </section>
 
     <aside class="rail rail-right">
-      <section class="inspector" id="inspector" aria-labelledby="inspector-heading">
+      <section class="inspector" id="inspector" aria-labelledby="inspector-heading" tabindex="0">
         <h2 class="visually-hidden" id="inspector-heading">Selected node</h2>
+        <div class="sheet-head">
+          <span class="sheet-grip" aria-hidden="true"></span>
+          <button type="button" class="btn btn-ghost btn-s" id="sheet-close">Close</button>
+        </div>
         <div class="inspector-empty" id="inspector-empty">
           <p>Select a node to see its shapes and the passage it was drawn from.</p>
         </div>
@@ -164,7 +167,7 @@
         <div id="agent-app">
           <div data-ns-slot="header"></div>
           <div data-ns-slot="chat"></div>
-          <details class="assistant-settings" id="model-settings">
+          <details class="assistant-settings" id="model-settings" data-ns-autoopen="false">
             <summary><svg class="icon"><use href="#i-settings"/></svg>AI model settings</summary>
             <div data-ns-slot="settings"></div>
           </details>
