@@ -64,6 +64,14 @@
           <strong>Upload a PDF</strong>
           <span>or drop it here. It is read in your browser.</span>
         </label>
+        <form class="link-form" id="link-form" novalidate>
+          <label for="paper-link">Or paste a link</label>
+          <div class="link-row">
+            <input id="paper-link" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="arxiv.org/abs/1706.03762">
+            <button type="submit" class="btn btn-ghost btn-s" id="link-load">Load</button>
+          </div>
+          <p class="link-help">arXiv links or ids, or a PDF link whose site allows it.</p>
+        </form>
         <details class="paste">
           <summary>Paste the text instead</summary>
           <label for="paste-text" class="visually-hidden">Paper text</label>
@@ -74,7 +82,7 @@
       </div>
       <div id="paper-card" class="paper-card" hidden>
         <svg class="icon icon-l"><use href="#i-file"/></svg>
-        <div><strong id="paper-name"></strong><span id="paper-meta"></span></div>
+        <div><strong id="paper-name"></strong><span id="paper-meta"></span><a id="paper-link-out" class="paper-link" href="#" target="_blank" rel="noopener noreferrer" hidden>View on arXiv</a></div>
         <button type="button" class="icon-btn" id="paper-remove" aria-label="Remove this paper"><svg class="icon"><use href="#i-x"/></svg></button>
       </div>
       <p class="paper-error" id="paper-error" role="alert" hidden></p>
@@ -106,7 +114,7 @@
         <svg class="icon icon-xl"><use href="#i-chalk"/></svg>
         <h3 id="empty-title">Put a paper on the board</h3>
         <ol class="steps">
-          <li id="step-paper"><span>1</span><p>Add a paper on the left: a PDF, pasted text, or the sample.</p></li>
+          <li id="step-paper"><span>1</span><p>Add a paper on the left: a PDF, an arXiv link, pasted text, or the sample.</p></li>
           <li id="step-key"><span>2</span><p>Add your AI provider key once, in <em>AI model settings</em> on the right.</p></li>
           <li id="step-draw"><span>3</span><p>Draw the data flow. Every node cites the passage it came from.</p></li>
         </ol>

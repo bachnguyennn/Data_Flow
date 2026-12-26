@@ -166,6 +166,6 @@ test("every agentTools action is registered with the right effect", async () => 
   registerActions({ register: (d) => defs.push(d) });
   assert.deepEqual(defs.map((d) => d.name).sort(), [...manifest.actions.agentTools].sort());
   const effects = Object.fromEntries(defs.map((d) => [d.name, d.effect]));
-  assert.deepEqual(effects, { get_paper_overview: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write" });
+  assert.deepEqual(effects, { get_paper_overview: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write", load_paper_link: "write" });
   for (const d of defs) assert.ok(d.description.length < 700, `${d.name} description is short`);
 });

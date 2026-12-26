@@ -3,6 +3,7 @@
 import { App } from "./app.js";
 import { Paper } from "./paper.js";
 import { GraphView } from "./graph-view.js";
+import { loadPdfjs } from "./pdf.js";
 import { CATEGORIES, categoryOf, visibleGraph, maxDepth, toMermaid, toOutline } from "./graph-model.js";
 
 const page = App.page;
@@ -130,8 +131,11 @@ class Side {
     $("#paper-card").hidden = !summary;
     $("#paper-title").textContent = summary ? summary.title : "No paper yet";
     if (summary) {
-      $("#paper-name").textContent = summary.source;
-      $("#paper-meta").textContent = `${summary.pages} ${summary.pages === 1 ? "page" : "pages"} · ${summary.words.toLocaleString()} words · ${summary.sections} sections`;
+      $("#paper-name").textContent = summary.link ? summary.title : summary.source;
+      $("#paper-meta").textContent = `${summary.link ? `${summary.source} · ` : ""}${summary.pages > 1 ? `${summary.pages} pages · ` : ""}${summary.words.toLocaleString()} words · ${summary.sections} sections`;
+      const link = $("#paper-link-out");
+      link.hidden = !summary.link;
+      if (summary.link) link.href = summary.link;
       announce(`Paper ready: ${summary.title}.`);
     }
     Empty.update();
@@ -330,8 +334,6 @@ class Empty {
 }
 
 class PaperInput {
-  static pdfjs = null;
-
   static start() {
     $("#paper-file").addEventListener("change", (e) => {
       const file = e.target.files && e.target.files[0];
@@ -351,6 +353,29 @@ class PaperInput {
       if (!r.ok) Side.error(r.reason);
     });
     $("#sample-btn").addEventListener("click", PaperInput.sample);
+    $("#link-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = $("#paper-link");
+      const value = input.value.trim();
+      if (!value) {
+        Side.error("Paste an arXiv link or id, or a PDF link.");
+        input.focus();
+        return;
+      }
+      $("#paper-error").hidden = true;
+      const button = $("#link-load");
+      button.disabled = true;
+      try {
+        const r = await page.loadLink(value);
+        if (r.ok) input.value = "";
+        else Side.error(r.reason);
+      } catch (error) {
+        console.error(error);
+        Side.error("That paper could not be read. If it is a scanned PDF, paste the text instead.");
+      } finally {
+        button.disabled = false;
+      }
+    });
     $("#paper-remove").addEventListener("click", () => page.clearPaper());
   }
 
@@ -363,12 +388,8 @@ class PaperInput {
       if (file.size > 40 * 1024 * 1024) throw new Error("That file is over 40 MB. Try a smaller PDF, or paste the method section.");
       let result;
       if (isPdf) {
-        if (!PaperInput.pdfjs) {
-          PaperInput.pdfjs = await import("../vendor/pdf.min.mjs");
-          PaperInput.pdfjs.GlobalWorkerOptions.workerSrc = new URL("../vendor/pdf.worker.min.mjs", import.meta.url).href;
-        }
         const data = new Uint8Array(await file.arrayBuffer());
-        const paper = await Paper.fromPdf(data, PaperInput.pdfjs, file.name);
+        const paper = await Paper.fromPdf(data, await loadPdfjs(), file.name);
         result = page.loadPaper(paper);
       } else {
         result = page.loadText(await file.text(), { source: file.name });
@@ -414,6 +435,7 @@ class Assistant {
   static engine = null;
   static running = new Map();
   static release = null;
+  static linkRelease = null;
 
   static needsKey() {
     const e = Assistant.engine;
@@ -560,6 +582,14 @@ page.ui = {
   },
   expand: ({ focus } = {}) => {
     Board.wipeTo(focus);
+  },
+  busy: (on, text) => {
+    if (on && !Assistant.linkRelease) Assistant.linkRelease = Busy.show(text || "Working…");
+    else if (on) Busy.text(text);
+    else if (Assistant.linkRelease) {
+      Assistant.linkRelease();
+      Assistant.linkRelease = null;
+    }
   },
 };
 

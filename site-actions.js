@@ -5,6 +5,7 @@
 // buttons also use. Operations refuse with {ok: false, reason} and change nothing.
 import { App } from "./js/app.js";
 import { graphInputSchema } from "./js/graph-model.js";
+import { parseArxiv } from "./js/paper-link.js";
 
 class SiteActions {
   /**
@@ -18,6 +19,7 @@ class SiteActions {
     actions.register(SiteActions.readSectionAction());
     actions.register(SiteActions.renderAction());
     actions.register(SiteActions.focusAction());
+    actions.register(SiteActions.linkAction());
   }
 
   static overviewAction() {
@@ -89,6 +91,26 @@ class SiteActions {
         },
       },
       execute: (args) => App.page.focus(args.node_id),
+    };
+  }
+
+  static linkAction() {
+    return {
+      name: "load_paper_link",
+      description: "Load an arXiv paper onto the page from the arXiv link or id the visitor gave you (for example 1706.03762 or https://arxiv.org/abs/1706.03762). It replaces the current paper and clears the board. Only arXiv is accepted here; for other papers ask the visitor to upload the PDF or paste a link in the Paper panel. Returns the paper's title and size, or ok false with a reason.",
+      effect: "write",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["link"],
+        properties: {
+          link: { type: "string", minLength: 4, maxLength: 200, description: "An arXiv id or arXiv link, exactly as the visitor gave it." },
+        },
+      },
+      execute: async (args) => {
+        if (!parseArxiv(args.link)) return { ok: false, reason: "That is not an arXiv id or link. Ask the visitor to upload the PDF or paste its link in the Paper panel." };
+        return App.page.loadLink(args.link);
+      },
     };
   }
 }

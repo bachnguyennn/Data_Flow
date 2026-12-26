@@ -3,6 +3,7 @@
 // the view through `ui` hooks, so Node tests can drive the page directly.
 
 import { Paper } from "./paper.js";
+import { classifyLink, loadPaperFromLink } from "./paper-link.js";
 import { normalizeGraph, expandToDepth, maxDepth, ancestors, countChildren, depthOf, CATEGORIES, categoryOf } from "./graph-model.js";
 
 const NOOP_UI = { paper() {}, graph() {}, select() {}, expand() {}, busy() {} };
@@ -27,6 +28,7 @@ export class DataFlowPage {
       return { ok: false, reason: "No readable text was found. If the PDF is a scan, paste the text instead." };
     }
     this.paper = paper;
+    this.paperLink = null;
     this.graph = null;
     this.report = null;
     this.history = [];
@@ -46,6 +48,28 @@ export class DataFlowPage {
     return this.loadPaper(new Paper(clean, { source: meta.source || "pasted text", title: meta.title }));
   }
 
+  /**
+   * Load a paper from a pasted arXiv link or id, or a PDF link whose host allows browser
+   * access. Replaces the current paper and graph.
+   */
+  async loadLink(input, onStep = () => {}) {
+    const link = classifyLink(input);
+    if (link.kind === "none") return { ok: false, reason: "That is not a link or an arXiv id. Paste an arXiv link or id, or a PDF link." };
+    this.ui.busy(true, `Fetching ${link.label}…`);
+    try {
+      const { loadPdfjs } = await import("./pdf.js");
+      const r = await loadPaperFromLink(input, loadPdfjs, (msg) => { this.ui.busy(true, msg); onStep(msg); });
+      if (!r.ok) return r;
+      const loaded = this.loadPaper(r.paper);
+      if (!loaded.ok) return loaded;
+      this.paperLink = r.link;
+      this.ui.paper(this.paperSummary());
+      return { ok: true, paper: this.paperSummary() };
+    } finally {
+      this.ui.busy(false);
+    }
+  }
+
   clearPaper() {
     this.paper = null;
     this.graph = null;
@@ -61,7 +85,8 @@ export class DataFlowPage {
   paperSummary() {
     const p = this.paper;
     if (!p) return null;
-    return { title: p.title, source: p.source, pages: p.pages, words: p.words, passages: p.passages.length, sections: p.sections.length };
+    const link = this.paperLink && this.paperLink.kind === "arxiv" ? this.paperLink.abs : undefined;
+    return { title: p.title, source: p.source, pages: p.pages, words: p.words, passages: p.passages.length, sections: p.sections.length, link };
   }
 
   /** What the agents read first: the paper outline and what the board shows now. */
@@ -69,11 +94,12 @@ export class DataFlowPage {
     const p = this.paper;
     const overview = { paper_loaded: !!p };
     if (!p) {
-      overview.note = "No paper is loaded. The visitor adds one with the Paper panel on the left: upload a PDF, paste text, or try the sample.";
+      overview.note = "No paper is loaded. The visitor adds one with the Paper panel on the left (upload a PDF, paste a link or text, or try the sample), or gives you an arXiv link or id for website_load_paper_link.";
     } else {
       overview.paper = {
         title: p.title,
         source: p.source,
+        link: this.paperLink && this.paperLink.kind === "arxiv" ? this.paperLink.abs : undefined,
         pages: p.pages,
         words: p.words,
         abstract: p.abstract(1200),
