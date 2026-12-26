@@ -83,6 +83,7 @@
       "render_dataflow",
       "focus_node",
       "load_paper_link",
+      "check_released_weights",
       "read_arxiv_method_pack",
       "search_arxiv_paper",
       "check_arxiv_graph"

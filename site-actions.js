@@ -25,6 +25,7 @@ class SiteActions {
     actions.register(SiteActions.renderAction());
     actions.register(SiteActions.focusAction());
     actions.register(SiteActions.linkAction());
+    actions.register(SiteActions.weightsAction());
   }
 
   static overviewAction() {
@@ -150,6 +151,22 @@ class SiteActions {
         if (!parseArxiv(args.link)) return { ok: false, reason: "That is not an arXiv id or link. Ask the visitor to upload the PDF or paste its link in the Paper panel." };
         return App.page.loadLink(args.link);
       },
+    };
+  }
+
+  static weightsAction() {
+    return {
+      name: "check_released_weights",
+      description: "Check the board against the loaded arXiv paper's released checkpoint on Hugging Face: parameter count, the stacked blocks and module tree, and which drawn nodes match. Reads about 25 KB of file headers, never the weights. Call it only when the visitor asks to check against the released code or weights, or to fill in a count the paper's text does not state. Facts from it are the checkpoint's, not the paper's. Returns summary, or ok false with a reason.",
+      effect: "read",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          repo: { type: "string", minLength: 3, maxLength: 120, description: "Optional Hugging Face repo, org/name, when the visitor names one or the paper is not on arXiv." },
+        },
+      },
+      execute: (args) => App.page.checkWeights(args || {}),
     };
   }
 }

@@ -116,8 +116,10 @@ export async function loadPaperFromLink(input, loadPdfjs, onStep = () => {}) {
   if (link.kind === "arxiv") {
     const ref = `${link.id}${link.version}`;
     onStep(`Fetching ${link.label} from arXiv…`);
+    let htmlStatus = 0;
     if (typeof DOMParser === "function") {
       const html = await fetchChecked(`https://arxiv.org/html/${ref}`, "text/html");
+      htmlStatus = html.status || 0;
       if (html.ok) {
         const doc = new DOMParser().parseFromString(await html.res.text(), "text/html");
         const { title, text } = arxivHtmlToText(doc);
@@ -130,7 +132,9 @@ export async function loadPaperFromLink(input, loadPdfjs, onStep = () => {}) {
     onStep(`Fetching the PDF of ${link.label}…`);
     const pdf = await fetchChecked(`https://arxiv.org/pdf/${ref}`, "application/pdf");
     if (!pdf.ok) {
-      if (pdf.status === 404) return { ok: false, reason: `arXiv has no paper ${link.label}. Check the id.` };
+      // A missing id: the PDF answers 404, or arXiv answered 404 for the HTML and the
+      // PDF's 404 came without CORS headers, so the browser reports a blocked fetch.
+      if (pdf.status === 404 || (htmlStatus === 404 && pdf.blocked)) return { ok: false, reason: `arXiv has no paper with id ${ref}. Check the id.` };
       if (pdf.tooBig) return { ok: false, reason: "That PDF is over 40 MB. Download it and drop it in instead." };
       return { ok: false, reason: `arXiv did not answer for ${link.label}. Try again, or download the PDF and drop it in.` };
     }

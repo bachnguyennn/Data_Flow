@@ -45,7 +45,7 @@ test("loadPaperFromLink fetches the canonical arXiv PDF URL without .pdf and rep
   try {
     const r = await loadPaperFromLink("https://arxiv.org/pdf/1706.03762v7.pdf", async () => ({}));
     assert.equal(r.ok, false);
-    assert.match(r.reason, /no paper arXiv:1706\.03762v7/);
+    assert.match(r.reason, /^arXiv has no paper with id 1706\.03762v7\. Check the id\.$/);
     assert.ok(seen.includes("https://arxiv.org/pdf/1706.03762v7"), seen.join(", "));
     assert.ok(seen.every((u) => !u.endsWith(".pdf")));
 

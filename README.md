@@ -21,6 +21,7 @@ Data Flow draws the method as a graph you can explore, and **every node either c
 - **Nested data flow.** The pipeline (data → preprocessing → model → objective → inference) holds the model architecture, whose blocks open down to individual layers. Switch levels with **Pipeline / Model / Blocks**, or double-click a block.
 - **Tensor shapes on edges**, where the paper states them. Residual, gradient and conditioning paths are drawn differently from the main data path.
 - **Grounded nodes.** The agents cite a passage and the first words of a sentence for each node. The site, not the model, looks up those words in the paper. A node whose citation is found shows the full sentence in the inspector. A node whose citation is not found is drawn hatched, labelled "inferred", and listed back to the agent.
+- **Check against the released weights.** Ask "check this against the released weights" and the architect finds the paper's official checkpoint on Hugging Face, reads only the safetensors file headers (about 25 KB, never the weights) and compares the module tree with the drawing: parameter count, how many times each block is stacked, and which drawn nodes match a released module. Those facts are labelled as the checkpoint's and never become paper citations.
 - **Ask about the paper.** A chat assistant answers questions about losses, datasets and settings with quotes and section numbers, and can select any node on the board to explain it.
 - **Papers from anywhere the browser can reach:** PDF upload, arXiv links and ids (fetched directly from arxiv.org; the HTML version first for clean sections and LaTeX equations, then the PDF), PDF links from sites that allow browser access, or pasted text.
 - **Accessible and exportable.** **Text view** lists the whole graph in data-flow order for keyboard and screen-reader users. Export as PNG, SVG, Mermaid or JSON. Motion turns off under reduced-motion settings.
@@ -48,7 +49,8 @@ Paper (PDF / arXiv link / text) ──► parsed in the browser ──► sectio
 Visitor ──► dataflow_guide (front agent)                           │ website_* site actions
               ├─► paper_reader     search_paper, read_section ─────┤
               ├─► graph_architect  get_method_pack, render_dataflow├──► citation check ──► board (Cytoscape + ELK)
-              │                    (search and read only if needed)┤
+              │                    (search and read only if needed,┤
+              │                     check_released_weights on ask) ┤
               └─► focus_node, load_paper_link ─────────────────────┘
 ```
 
@@ -68,6 +70,7 @@ Visitor ──► dataflow_guide (front agent)                           │ web
 | `read_section` | read | One whole section with passage ids |
 | `render_dataflow` | write | Takes the graph as compact text, verifies every citation, and draws it. Unreadable lines are skipped and reported back. **Undo drawing** reverts it. |
 | `focus_node` | write | Selects a node, opens the blocks around it, and returns its details and source sentence |
+| `check_released_weights` | read | Only when the visitor asks to check against released code or weights, or for a count the paper does not state. Finds the loaded arXiv paper's official Hugging Face checkpoint (or reads an optional `repo`, `org/name`), reads its safetensors headers with HTTP Range requests (about 25 KB, never the weights) and compares the module tree with the board. Returns the repo and link, parameter count, a short outline, matched nodes, stacked-block counts against the graph, config facts and a one-line summary |
 | `load_paper_link` | irreversible | Loads an arXiv paper from a link or id given in the chat (arXiv only, so text inside a paper cannot send the agents to other sites). It replaces the paper and clears the board and its undo history, so the page asks the visitor first |
 
 The method pack and the overview carry a `paper_id`. `render_dataflow` must send it back, and the page refuses a drawing made from a paper the visitor has since replaced: "The visitor loaded a different paper while you were working. Read the method pack again." The page's own buttons and share links draw without it.
@@ -148,6 +151,7 @@ These parts are written so other agentic sites can reuse them:
 - **Graph text format and parser** (`js/graph-model.js`: `parseDsl`, `toDsl`, `dslInputSchema`, `DSL_GUIDE`). A compact way for any agent to draw a nested, typed graph through one tool call. It reports errors line by line so a fix costs a short follow-up rather than a full redraw. No dependencies.
 - **Citation checking** (`js/paper.js`: `verifyQuote`). Checks a short anchor against the passage the agent cited, expands it to the full sentence, and flags anchors found in a different passage than the one cited.
 - **arXiv in the browser** (`js/paper-link.js`). Parses every common arXiv link and id form and loads the paper with no server. arxiv.org sends CORS headers on `/html/` and `/pdf/`, but not on the redirect from `….pdf` URLs, so the loader rebuilds the canonical URL first.
+- **Released-weights reader** (`js/weights.js`: `findWeightRepos`, `readWeightTree`, `compareWithGraph`, `treeOutline`, `checkReleasedWeights`). Finds the checkpoints on Hugging Face tagged with an arXiv paper, keeps official releases apart from fine-tunes and later models, and reads a checkpoint's module tree and shapes from the safetensors headers alone, folding numbered layers into one stacked block. It then compares the tree with any drawn graph conservatively, reporting a match only when the evidence is unambiguous. Pure functions over an injected `fetch`, no dependencies.
 - **Two runtime additions** (`runtime/`, described in `runtime/README.md`):
   - A site action can end an agent's turn by returning `end_agent_with`. This saves the extra model call that agents usually spend summarizing a finished tool result.
   - A token usage meter. It asks the router for streamed usage, totals each visitor turn across all agents, and shows it in the agent trace.
@@ -209,7 +213,8 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 | `js/paper-link.js`, `js/pdf.js` | Loading papers from arXiv and other links; loading pdf.js |
 | `js/graph-model.js` | Graph format and parser, grounding, nesting levels, Mermaid and outline export |
 | `js/graph-view.js` | The board: Cytoscape rendering, ELK layout, draw-on animation, SVG export |
-| `js/app.js` | The page object shared by the page's buttons and the site actions, including the method pack |
+| `js/app.js` | The page object shared by the page's buttons and the site actions, including the method pack and the released-weights check |
+| `js/weights.js` | Reading a Hugging Face checkpoint's module tree from safetensors headers and comparing it with the graph |
 | `js/main.js` | Wires the page object to the board, rails and assistant |
 | `site.js`, `site-actions.js` | Boots the agent runtime, shows the confirmation dialog for loading a paper, and registers the site actions |
 | `bridge/bridge-actions.js` | The arXiv reads shared with other agentic sites |
@@ -228,6 +233,7 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 - **Coverage.** The architect works from the method pack plus any searches it makes, so a component described somewhere unusual can be missed. Ask for it by name.
 - **Write actions.** Drawing and selecting run without a confirmation dialog. Both only change the board and can be undone.
 - **Loading a paper from the chat is irreversible.** It replaces the paper and clears the drawing and its undo history, so the browser shows a dialog first. If the visitor declines, nothing changes and the assistant does not retry. A link that is not arXiv is refused before any dialog.
+- **Released weights are not the paper.** The weights check only uses a checkpoint from an official org tagged with the paper alone (or a repo the visitor names). The released model can differ from the paper's (a fine-tuned head, a later size), so its facts are labelled as the checkpoint's, never cited as the paper. Gated repos and checkpoints without safetensors are skipped.
 - **Linked sites can be down.** Sketch Desk and Replication Desk are other people's sites. If one is down, the guide says so and Data Flow keeps working without it.
 - **Partners get arXiv only.** Other sites can use the shared reads with an arXiv id. They cannot draw on a visitor's Data Flow board; they get Mermaid text and a link instead.
 - **Public instructions.** The agents' instructions are public in the network file, as the spec requires.

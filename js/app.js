@@ -9,7 +9,7 @@ import { normalizeGraph, expandToDepth, maxDepth, ancestors, countChildren, dept
 // older graph-model.js.
 import * as GraphModel from "./graph-model.js";
 
-const NOOP_UI = { paper() {}, graph() {}, select() {}, expand() {}, busy() {} };
+const NOOP_UI = { paper() {}, graph() {}, select() {}, expand() {}, busy() {}, weights() {} };
 const HISTORY_LIMIT = 10;
 
 /** Budgets for website_get_method_pack, in characters of passage text (about 4 per token). */
@@ -30,6 +30,10 @@ const PACK_HIDDEN = /^(abstract|references|bibliography|acknowledg(e)?ments?)\b/
 const LEVEL_NAMES = ["pipeline", "model", "blocks", "layers"];
 /** What render() says when an agent draws from a paper the visitor has since replaced. */
 export const STALE_PAPER = "The visitor loaded a different paper while you were working. Read the method pack again.";
+/** A Hugging Face repo id, "org/name" (js/weights.js checks it again). */
+const HF_REPO = /^[A-Za-z0-9][\w.-]{0,95}\/[A-Za-z0-9][\w.-]{0,95}$/;
+/** How much of the released module tree the agent gets: lines and depth. */
+export const WEIGHTS_OUTLINE = { maxLines: 14, maxDepth: 3 };
 
 /** A short, stable id for one loaded paper: FNV-1a of its title, size and load number. */
 function paperIdFor(paper, loads) {
@@ -144,6 +148,60 @@ export function sketchOutline(graph, budget = SKETCH_LIMIT) {
   return clip(text, budget);
 }
 
+/**
+ * The part of a checkReleasedWeights result an agent needs, phrased as what the released
+ * weights show: repo and link, parameter count, a short folded outline, matched nodes,
+ * stacked-block counts against the graph, config facts and a one-line summary.
+ *
+ * :param r: checkReleasedWeights's result.
+ * :param W: the js/weights.js module (fmtParams, treeOutline).
+ * :param graph: the board's graph, or null.
+ */
+function compactWeights(r, W, graph) {
+  if (!r.ok) {
+    return {
+      ok: false,
+      reason: r.reason,
+      candidates: (r.candidates || []).slice(0, 3).map((c) => `${c.repo} (${c.relation})`),
+      note: r.candidates && r.candidates.length ? "Pass one of these as repo only if the visitor names it or agrees it is the paper's model." : undefined,
+    };
+  }
+  const w = r.weights;
+  const c = r.comparison;
+  const label = (id) => (graph && graph.nodes.find((n) => n.id === id)?.label) || id;
+  const params = `${W.fmtParams(w.params)}${w.params_complete ? "" : " (some shards not read)"}`;
+  const out = {
+    ok: true,
+    repo: r.repo,
+    link: `https://huggingface.co/${r.repo}`,
+    params,
+    outline: W.treeOutline(w, WEIGHTS_OUTLINE),
+  };
+  const bits = [`${r.repo} has ${params} parameters`];
+  if (c) {
+    out.matches = c.matches.slice(0, 10).map((m) => `${m.nodeId} = ${m.module}`);
+    if (c.repeats_agree.length) out.repeats_agree = c.repeats_agree.map((x) => `${x.nodeId} x${x.repeat} (${x.module})`);
+    if (c.repeats_differ.length) out.repeats_differ = c.repeats_differ.map((x) => `${x.nodeId}: graph x${x.graphRepeat}, weights x${x.weightsRepeat} (${x.module})`);
+    if (c.repeats_missing.length) out.repeats_missing = c.repeats_missing.map((x) => `${x.nodeId}: weights x${x.weightsRepeat} (${x.module}), graph gives no count`);
+    for (const x of c.repeats_agree) bits.push(`${x.module} stacked ${x.repeat} times, as drawn for "${label(x.nodeId)}"`);
+    for (const x of c.repeats_differ) bits.push(`${x.module} stacked ${x.weightsRepeat} times where the graph says x${x.graphRepeat} for "${label(x.nodeId)}"`);
+    for (const x of c.repeats_missing) bits.push(`${x.module} stacked ${x.weightsRepeat} times; the graph gives no count for "${label(x.nodeId)}"`);
+    const differ = c.config_facts.filter((f) => f.graph && !f.graph.agrees);
+    for (const f of differ.slice(0, 2)) bits.push(`${f.key} = ${f.value} where the graph says ${f.graph.text} on ${f.graph.nodeId}`);
+    bits.push(`${c.matches.length} drawn node${c.matches.length === 1 ? "" : "s"} match a released module`);
+  }
+  const config = (c ? c.config_facts : []).map((f) => `${f.key}=${f.value}${f.graph ? (f.graph.agrees ? " (agrees with graph)" : ` (graph: ${f.graph.text})`) : ""}`);
+  if (!c && w.config) {
+    for (const k of ["model_type", "hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size", "patch_size", "image_size", "vocab_size"]) {
+      if (w.config[k] !== undefined) config.push(`${k}=${w.config[k]}`);
+    }
+  }
+  if (config.length) out.config = config.slice(0, 8);
+  out.summary = clip(`The released weights show ${bits.join("; ")}.`, 320);
+  out.note = "These facts come from the released checkpoint, not the paper: name the repo, never cite them as @pN.";
+  return out;
+}
+
 export class DataFlowPage {
   constructor() {
     this.paper = null;
@@ -161,6 +219,8 @@ export class DataFlowPage {
     // Passage ids whose text an agent already got in this task, so search does not send
     // them again. Reset when a task starts over: paper load, overview, method pack, render.
     this.shown = new Set();
+    // The last released-weights check (checkWeights), for the view.
+    this.weights = null;
   }
 
   /** Load a parsed paper. Clears any graph from an earlier paper. */
@@ -179,6 +239,7 @@ export class DataFlowPage {
     this.selected = null;
     this.shown = new Set();
     this.version += 1;
+    this.clearWeights();
     this.ui.paper(this.paperSummary());
     this.ui.graph(null);
     return { ok: true, paper: this.paperSummary() };
@@ -223,6 +284,7 @@ export class DataFlowPage {
     this.selected = null;
     this.shown = new Set();
     this.version += 1;
+    this.clearWeights();
     this.ui.paper(null);
     this.ui.graph(null);
     return { ok: true };
@@ -445,6 +507,7 @@ export class DataFlowPage {
     }
     let input = args;
     let parseErrors = [];
+    let parseWarnings = [];
     if (args && typeof args.graph === "string") {
       if (typeof GraphModel.parseDsl !== "function") return { ok: false, reason: "This page cannot read graph text yet." };
       const parsed = GraphModel.parseDsl(args.graph);
@@ -458,6 +521,7 @@ export class DataFlowPage {
       }
       input = parsed.graph;
       parseErrors = errors;
+      parseWarnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
     }
     const result = normalizeGraph(input, this.paper);
     if (!result.ok) return parseErrors.length ? { ...result, parse_errors: parseErrors.slice(0, 5) } : result;
@@ -484,6 +548,9 @@ export class DataFlowPage {
       inferred_leaves: r.inferred,
       quotes_not_found: r.quotes_not_found,
       parse_errors: parseErrors.length ? parseErrors.slice(0, 5) : undefined,
+      // Repairs the parser made (such as JSON or a code fence instead of graph text). They
+      // do not stop end_agent_with; they tell the agent which format slips to avoid.
+      parse_warnings: parseWarnings.length ? parseWarnings.slice(0, 5) : undefined,
       citation_mismatch: r.citation_mismatch && r.citation_mismatch.length ? r.citation_mismatch : undefined,
       note: notes.length ? notes.join(" ") : undefined,
     };
@@ -503,6 +570,60 @@ export class DataFlowPage {
     const head = `Drew "${clip(g.title, 60)}": ${r.nodes} nodes (${r.grounded} cited ${r.grounded === 1 ? "leaf" : "leaves"}${inferred}). Levels: ${levels}.`;
     const flow = ` Pipeline: ${top.join(" → ")}.`;
     return clip(head.length + flow.length <= 300 ? head + flow : head, 300);
+  }
+
+  /** Forget the last weights check: it described another paper. */
+  clearWeights() {
+    if (!this.weights) return;
+    this.weights = null;
+    this.uiWeights(null);
+  }
+
+  /** Call ui.weights when the view has it (an older main.js may not). */
+  uiWeights(result) {
+    if (typeof this.ui.weights === "function") this.ui.weights(result);
+  }
+
+  /**
+   * Check the board against the paper's released weights on Hugging Face (js/weights.js):
+   * finds the official checkpoint tagged with the loaded arXiv paper, or reads `repo`,
+   * from the safetensors headers only (about 25 KB, never the weights), and compares its
+   * module tree with the drawing. Stores the full result in this.weights for the view and
+   * returns a compact one for the agent. Weights facts are not paper citations.
+   *
+   * :param args: {repo?: "org/name"}
+   * :param opts: {fetch?} for tests; the browser's fetch otherwise.
+   */
+  async checkWeights(args = {}, opts = {}) {
+    const repo = typeof args?.repo === "string" ? args.repo.trim().replace(/^https:\/\/huggingface\.co\//, "").replace(/\/+$/, "") : "";
+    if (repo && !HF_REPO.test(repo)) return { ok: false, reason: `"${clip(repo, 60)}" is not a Hugging Face repo id. Use the form org/name, such as google/vit-base-patch16-224.` };
+    const arxiv = this.paperLink && this.paperLink.kind === "arxiv" ? this.paperLink.id : null;
+    if (!repo && !arxiv) {
+      return {
+        ok: false,
+        reason: this.paper
+          ? "The loaded paper did not come from arXiv, so its released weights cannot be looked up. Give a Hugging Face repo id (org/name) to check against."
+          : "No paper is loaded. Load an arXiv paper first, or give a Hugging Face repo id (org/name).",
+      };
+    }
+    const paperId = this.paperId;
+    const fetchFn = opts.fetch || ((url, init) => globalThis.fetch(url, init));
+    const graph = this.graph;
+    let W;
+    let full;
+    try {
+      W = await import("./weights.js");
+      full = await W.checkReleasedWeights(arxiv, graph, { fetch: fetchFn, repo: repo || undefined });
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      const blocked = e instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(msg);
+      return { ok: false, reason: blocked ? "Hugging Face did not answer. Try again later." : `The released weights could not be read: ${clip(msg, 200)}` };
+    }
+    if (this.paperId !== paperId) return { ok: false, reason: "The visitor loaded a different paper while the weights were read. Check again if they ask." };
+    // graph: the drawing compared, so the view can tell when the board has changed since.
+    this.weights = { ...full, paperId, arxiv: arxiv || undefined, graph };
+    this.uiWeights(this.weights);
+    return compactWeights(full, W, graph);
   }
 
   undo() {

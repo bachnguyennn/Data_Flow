@@ -24,7 +24,7 @@ const CALL_BUDGET = 16000;
 // Then the two partner sites (tests/partner.test.mjs), offered under their tool names.
 const PARTNER_TOOLS = ["sketch_desk", "replication_desk"];
 const GUIDE_TOOLS = ["website_get_paper_overview", "website_load_paper_link", "website_focus_node", "paper_reader", "graph_architect", ...PARTNER_TOOLS];
-const ARCHITECT_TOOLS = ["website_get_method_pack", "website_search_paper", "website_read_section", "website_render_dataflow"];
+const ARCHITECT_TOOLS = ["website_get_method_pack", "website_search_paper", "website_read_section", "website_render_dataflow", "website_check_released_weights"];
 const ARXIV_TOOLS = ["website_read_arxiv_method_pack", "website_search_arxiv_paper", "website_check_arxiv_graph"];
 
 const config = JSON.parse(await readFile(new URL("../data_flow.network.json", import.meta.url), "utf8"));

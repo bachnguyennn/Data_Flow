@@ -172,7 +172,7 @@ test("every agentTools action is registered by the page or shared by the bridge,
   assert.deepEqual([...page, ...BRIDGE_ONLY].sort(), [...manifest.actions.agentTools].sort());
   for (const name of BRIDGE_ONLY) assert.ok(!page.includes(name), `${name} is shared by the bridge only`);
   const effects = Object.fromEntries(defs.map((d) => [d.name, d.effect]));
-  assert.deepEqual(effects, { get_paper_overview: "read", get_method_pack: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write", load_paper_link: "irreversible" });
+  assert.deepEqual(effects, { get_paper_overview: "read", get_method_pack: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write", load_paper_link: "irreversible", check_released_weights: "read" });
   for (const d of defs) {
     assert.ok(d.description.length < 700, `${d.name} description is short`);
     assert.equal(d.availability ?? "local-only", "local-only", `${d.name} stays on this page`);
@@ -210,6 +210,11 @@ test("the front agent names no website tool; sub-agents know the arXiv fallback"
     assert.ok(agent(name).tools.includes("website_read_arxiv_method_pack"));
   }
   assert.ok(agent("graph_architect").tools.includes("website_check_arxiv_graph"));
+  // The released-weights check belongs to the architect; the guide asks it in plain words.
+  assert.ok(agent("graph_architect").tools.includes("website_check_released_weights"));
+  assert.ok(!agent("dataflow_guide").tools.includes("website_check_released_weights"));
+  assert.match(agent("graph_architect").instructions, /website_check_released_weights[\s\S]*never as xN, \{\.\.\.\} or @pN/);
+  assert.match(agent("dataflow_guide").instructions, /released weights/);
   assert.deepEqual(net.metadata.sample_queries, manifest.networks[0].sample_queries);
   assert.ok(net.metadata.sample_queries.some((q) => /^Load arXiv 1706\.03762 and draw its data flow\.$/.test(q)));
   assert.ok(net.metadata.sample_queries.some((q) => /run this model on my own data/.test(q)), "one query the site declines");

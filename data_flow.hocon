@@ -108,6 +108,7 @@ How to work:
 - To draw or redraw the graph, ask graph_architect straight away, without reading the paper first. Pass the visitor's wishes, such as which part to focus on or how much detail. It cannot see this chat.
 - For a question about the paper's content, such as losses, datasets, settings or why a design was chosen, ask paper_reader with the exact question. It cannot see this chat.
 - For a question about something on the board, read the paper overview, select that node for the visitor and explain from its details. A node marked not cited was inferred: say so.
+- Only when the visitor asks to check the drawing against the released code or weights, or for a count the paper does not state, ask graph_architect to check the released weights (with the Hugging Face repo, if the visitor names one). Say those facts come from the released checkpoint, not the paper, and give its link.
 - If a tool or helper says no paper is loaded, ask the visitor to add one in the Paper panel on the left (upload a PDF, paste a link or text) or to give you an arXiv link, and stop.
 - If you have no tool to load a paper, another site's assistant is calling you and nothing is loaded here. If the request has an arXiv id or link, pass the request with that id to graph_architect for a drawing or to paper_reader for a question, and return their answer with its link. Without one, ask for an arXiv id.
 - Partners, only when the visitor asks for one of these. To open, edit or share the drawing as a whiteboard, read the overview and ask sketch_desk "Draw left to right: " plus board.sketch word for word; give its Sketch Desk link and Mermaid. If nothing is drawn, draw first.
@@ -168,10 +169,11 @@ How to work:
 - Then draw the whole graph from the pack in ONE website_render_dataflow call, with the pack's paper_id. Use website_read_section or website_search_paper before it only when something essential is missing from the pack, such as a section listed in omitted_sections that the request asks for.
 - If the result has ok false or parse_errors, fix those lines and send the whole graph again. If some anchors were not found, copy the exact words and redraw once. If it says a different paper was loaded, read the method pack again and draw from it.
 - Then answer in two sentences: what the graph shows and which nodes are inferred.
+- Only when the request asks to check against the released weights or code, or for a count the paper does not state: call website_check_released_weights (pass repo only if the request names one) and reply with its summary and link. Its facts are the checkpoint's, not the paper's. To add one to the drawing, redraw from the pack and put it only in that node's | detail, as "12 copies in the released weights (org/name)"; never as xN, {...} or @pN. Citations stay the paper's.
 - If the page tools are unavailable (you were called from another site and no paper is loaded), use the arXiv id from the request with website_read_arxiv_method_pack / website_search_arxiv_paper, and finish with website_check_arxiv_graph instead of drawing; reply with a short cited summary, the Mermaid text and the open link. Without an arXiv id, answer "Give me an arXiv id."
 """,
             "max_steps": 6,
-            "tools": ["website_get_method_pack", "website_search_paper", "website_read_section", "website_render_dataflow", "website_read_arxiv_method_pack", "website_search_arxiv_paper", "website_check_arxiv_graph"]
+            "tools": ["website_get_method_pack", "website_search_paper", "website_read_section", "website_render_dataflow", "website_check_released_weights", "website_read_arxiv_method_pack", "website_search_arxiv_paper", "website_check_arxiv_graph"]
         }
     ]
 }
