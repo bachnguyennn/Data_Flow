@@ -435,6 +435,13 @@ class Assistant {
   static engine = null;
   static running = new Map();
   static release = null;
+
+  /** Count node lines in the graph text (or nodes in the legacy JSON form). */
+  static nodeCount(args = {}) {
+    if (Array.isArray(args.nodes)) return args.nodes.length;
+    if (typeof args.graph !== "string") return "";
+    return args.graph.split("\n").filter((l) => /^\s*[A-Za-z][\w-]*\s*:/.test(l)).length || "";
+  }
   static linkRelease = null;
 
   static needsKey() {
@@ -480,7 +487,9 @@ class Assistant {
         website_search_paper: `${who} is searching the paper for “${String(args.query || "").slice(0, 48)}”`,
         website_read_section: `${who} is reading a section`,
         website_get_paper_overview: `${who} is reading the paper outline`,
-        website_render_dataflow: `${who} is drawing ${Array.isArray(args.nodes) ? args.nodes.length : ""} nodes`,
+        website_render_dataflow: `${who} is drawing ${Assistant.nodeCount(args)} nodes`.replace("  ", " "),
+        website_get_method_pack: `${who} is reading the method sections`,
+        website_load_paper_link: `${who} is fetching the paper from arXiv`,
         website_focus_node: `${who} is pointing at a node`,
         paper_reader: "Guide asked the Reader",
         graph_architect: "Guide asked the Architect",
