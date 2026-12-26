@@ -1,0 +1,83 @@
+{
+  "brand": "Data Flow",
+  "networks": [
+    {
+      "name": "data_flow",
+      "front_man": "dataflow_guide",
+      "hocon": "./data_flow.network.json",
+      "description": "Load a machine-learning paper and I will draw its data flow, citing a passage for every node.",
+      "tags": [
+        "agentified-website",
+        "machine-learning",
+        "papers",
+        "graph"
+      ],
+      "sample_queries": [
+        "Draw the data flow of this paper: the overall pipeline, with the model architecture nested inside it and tensor shapes where the paper gives them.",
+        "What loss function and optimizer does the paper use, and with which settings?",
+        "Show me the attention block and explain what goes in and out of it.",
+        "Why is this node marked as inferred?",
+        "Can you run this model on my own data and tell me its accuracy?"
+      ]
+    }
+  ],
+  "llm_router": {
+    "base_url": "https://api.otari.ai/api/v1",
+    "mock": false,
+    "byok_router": "https://api.otari.ai/api/v1"
+  },
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "closed",
+    "deny_origins": [],
+    "note": "Local agents and page-local actions only."
+  },
+  "agent_mcp": {
+    "protocol": "nsdeploy-agent-mcp/v1",
+    "network": "data_flow",
+    "front_man": "dataflow_guide",
+    "available": false,
+    "reason": "This is a static bundle; a public MCP facade requires an application host."
+  },
+  "theme": {
+    "primary": "#3B5A4C"
+  },
+  "linking": {
+    "protocol": "nsdeploy-link/v1",
+    "exports": [
+      {
+        "network": "data_flow",
+        "front_man": "dataflow_guide",
+        "aliases": [
+          "data_flow",
+          "dataflow_guide"
+        ],
+        "url": "data_flow"
+      }
+    ],
+    "imports": [],
+    "link_updates": {
+      "mode": "browser-local"
+    }
+  },
+  "deployment": {
+    "mode": "static",
+    "self_contained_runtime": true,
+    "browser_mock": false,
+    "direct_byok": true,
+    "direct_mcp_requires_cors": true,
+    "public_mcp_facade": false
+  },
+  "actions": {
+    "version": 1,
+    "module": "./site-actions.js",
+    "bridge": "./bridge/action-bridge.html",
+    "agentTools": [
+      "get_paper_overview",
+      "search_paper",
+      "read_section",
+      "render_dataflow",
+      "focus_node"
+    ]
+  }
+}

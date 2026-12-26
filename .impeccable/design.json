@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "source": "DESIGN.md",
+  "extensions": {
+    "motion": {
+      "ease": "cubic-bezier(0.16, 1, 0.3, 1)",
+      "drawOnStepMs": "18-70, scaled to node count",
+      "edgeStrokeMs": 420,
+      "boardWipeMs": 620,
+      "reducedMotion": "draw-on and wipe disabled"
+    },
+    "breakpoints": { "compact": "1100px", "stacked": "900px" },
+    "shadows": { "float": "0 12px 28px rgba(8, 14, 11, 0.45)" },
+    "focusRing": "2px solid #F2D46B, offset 2px"
+  }
+}

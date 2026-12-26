@@ -1,0 +1,59 @@
+The Transformer, Summarized: A Sample Paper for Data Flow
+
+This is a short summary of the Transformer sequence-to-sequence model, written for the Data Flow demo. It is not the original paper. It follows the usual structure of a machine-learning paper so the agents have sections, passages and numbers to cite.
+
+Abstract
+
+We summarize the Transformer, a sequence transduction model that replaces recurrence and convolution with attention alone. The model maps a source sentence to a target sentence with an encoder and a decoder, each a stack of identical layers built from multi-head self-attention and position-wise feed-forward networks. Trained on English-German translation, it reaches strong quality while training faster than recurrent models because every position in a layer is computed in parallel.
+
+1 Introduction
+
+Recurrent networks process tokens one after another, which limits parallel training on long sequences. Attention lets every position look at every other position in a constant number of steps. The Transformer is built entirely from attention and simple feed-forward layers, with residual connections and layer normalization around each sub-layer.
+
+2 Data and Preprocessing
+
+The training data is a parallel corpus of about 4.5 million English-German sentence pairs. Sentences are tokenized and encoded with byte-pair encoding into a shared source-target vocabulary of about 37000 tokens. Sentence pairs are batched together by approximate sequence length, and each training batch holds roughly 25000 source tokens and 25000 target tokens.
+
+3 Model Architecture
+
+The model has an encoder-decoder structure. The encoder maps an input sequence of token ids of length n to a sequence of continuous representations of size n by d_model. Given those representations, the decoder generates the output sequence one token at a time, consuming the previously generated tokens as additional input. All sub-layers and embedding layers produce outputs of dimension d_model = 512.
+
+3.1 Embeddings and Positional Encoding
+
+Input tokens and output tokens are converted to vectors of dimension d_model with learned embeddings, and the embedding weights are multiplied by the square root of d_model. Because the model has no recurrence, positional encodings are added to the input embeddings at the bottoms of the encoder and decoder stacks. The positional encodings use sine and cosine functions of different frequencies and have the same dimension d_model as the embeddings, so the two can be summed. Dropout with rate 0.1 is applied to the sums of the embeddings and the positional encodings.
+
+3.2 Encoder
+
+The encoder is a stack of N = 6 identical layers. Each layer has two sub-layers: a multi-head self-attention mechanism, followed by a simple position-wise fully connected feed-forward network. A residual connection is employed around each of the two sub-layers, followed by layer normalization, so the output of each sub-layer is LayerNorm(x + Sublayer(x)). The output of the final encoder layer, of shape n by 512, is passed to every decoder layer as memory.
+
+3.3 Decoder
+
+The decoder is also a stack of N = 6 identical layers. In addition to the two sub-layers in each encoder layer, the decoder inserts a third sub-layer, which performs multi-head attention over the output of the encoder stack. The self-attention sub-layer in the decoder is masked so that a position cannot attend to subsequent positions, which keeps generation auto-regressive. As in the encoder, each sub-layer is wrapped in a residual connection followed by layer normalization.
+
+3.4 Multi-Head Attention
+
+An attention function maps a query and a set of key-value pairs to an output. Scaled dot-product attention computes the dot products of the query with all keys, divides each by the square root of d_k, and applies a softmax to obtain the weights on the values. Multi-head attention linearly projects the queries, keys and values h times into d_k, d_k and d_v dimensions, runs attention on each projection in parallel, concatenates the results and projects them again. We use h = 8 parallel attention heads, with d_k = d_v = d_model / h = 64.
+
+3.5 Position-wise Feed-Forward Networks
+
+Each layer in the encoder and decoder contains a fully connected feed-forward network applied to each position separately and identically. It consists of two linear transformations with a ReLU activation in between. The input and output have dimension d_model = 512, and the inner layer has dimension d_ff = 2048.
+
+3.6 Output Layer
+
+The decoder output is converted to next-token probabilities with a learned linear transformation followed by a softmax over the vocabulary of 37000 tokens. The same weight matrix is shared between the two embedding layers and the pre-softmax linear transformation.
+
+4 Training
+
+The model is trained to minimize the cross-entropy between the predicted next-token distribution and the reference translation, with label smoothing of value 0.1. We use the Adam optimizer with beta1 = 0.9, beta2 = 0.98 and epsilon = 1e-9. The learning rate increases linearly for the first 4000 warmup steps and then decreases proportionally to the inverse square root of the step number. The base model is trained for 100000 steps on 8 GPUs.
+
+5 Inference
+
+At test time, translations are produced with beam search using a beam size of 4 and a length penalty of 0.6. The maximum output length is set to the input length plus 50 tokens, and decoding stops early when possible.
+
+6 Evaluation
+
+Translation quality is measured with BLEU on a held-out newstest set. Results for the original model are reported in the original paper; this summary does not restate them.
+
+7 Conclusion
+
+The Transformer shows that attention alone, combined with feed-forward layers, residual connections and normalization, is enough for strong sequence transduction, and it trains with far more parallelism than recurrent models.
