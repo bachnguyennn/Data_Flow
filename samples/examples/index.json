@@ -1,0 +1,16 @@
+[
+  {
+    "arxiv": "1706.03762v7",
+    "title": "Attention Is All You Need",
+    "short": "Transformer",
+    "file": "1706.03762.txt",
+    "note": "Written by hand in advance from the arXiv HTML text of v7 by the project's author with an AI coding assistant, not drawn by the site's agents. Every anchor is copied word for word from the paper and is checked again in the visitor's browser."
+  },
+  {
+    "arxiv": "2010.11929v2",
+    "title": "An Image is Worth 16x16 Words (Vision Transformer)",
+    "short": "Vision Transformer",
+    "file": "2010.11929.txt",
+    "note": "Written by hand in advance from the arXiv HTML text of v2 by the project's author with an AI coding assistant, not drawn by the site's agents. Every anchor is copied word for word from the paper and is checked again in the visitor's browser. Table 1 (layer counts, widths) is not in the text the site reads, so those numbers are left out."
+  }
+]

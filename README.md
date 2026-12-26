@@ -154,6 +154,8 @@ These parts are written so other agentic sites can reuse them:
 
 ## Using it
 
+**No key?** Open an example drawing, prepared in advance and labelled as such, with every citation checked again in your browser and no AI call: [Transformer](https://bachnguyennn.github.io/Data_Flow/?arxiv=1706.03762v7&example=1) · [Vision Transformer](https://bachnguyennn.github.io/Data_Flow/?arxiv=2010.11929v2&example=1). The examples were written by hand from each paper's text (by the author with an AI coding assistant), not by the site's agents.
+
 1. **Add a paper:** upload a PDF, paste an arXiv link or id (for example `1706.03762`), paste the text, or try the sample. The sample is a short Transformer summary written for this demo, not the original paper.
 2. **Add a key:** open **AI model settings** on the right. Your key stays in this browser and goes only to the provider you choose.
 3. **Draw:** press **Draw the data flow**, or ask in the chat. Click nodes to inspect them, change **Level**, toggle **Text view**, and **Export** when you are done.

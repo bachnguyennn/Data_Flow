@@ -1,0 +1,54 @@
+title Vision Transformer (ViT)
+data: ImageNet-21k / JFT-300M [data] {14M / 303M images} @p17 its superset ImageNet-21k with 21k classes and 14M images
+resize: Resize to 224 [preprocess] {resolution=224} @p39 Finally, all training is done on resolution 224
+model: Vision Transformer [group] @p10 feed the resulting sequence of vectors to a standard
+ patchify: Split into patches [preprocess] {P x P, N = HW/P^2} | Flattened 2D patches; N is the sequence length. @p11 To handle 2D images, we reshape the image
+ patch_emb: Patch embedding [linear] {width=D} | Trainable linear projection E of each flattened patch. @p11 dimensions with a trainable linear projection (Eq. 1)
+ cls: Prepend [class] token [embedding] @p12 we prepend a learnable embedding to the sequence
+ pos: Add position embeddings [positional] | Learnable 1D position embeddings. @p12 We use standard learnable 1D position embeddings
+ emb_drop: Dropout [dropout] @p39 directly after adding positional- to patch embeddings
+ encoder: Transformer encoder layer [group] @p13 consists of alternating layers of multiheaded self-attention
+  ln1: LayerNorm [norm] @p13 Layernorm (LN) is applied before every block
+  msa: Multihead self-attention [group] {k heads, D_h = D/k} @p38 Multihead self-attention (MSA) is an extension of SA
+   attn_w: Attention weights from q, k [attention] @p38 are based on the pairwise similarity between two elements
+   wsum: Weighted sum of values [attention] @p38 we compute a weighted sum over all values
+   proj: Concat heads + projection [linear] @p38 in parallel, and project their concatenated outputs
+  res1: Residual add [residual] @p13 and residual connections after every block
+  ln2: LayerNorm [norm] @p13 is applied before every block, and residual connections
+  mlp: MLP [mlp] {2 layers, GELU} @p13 The MLP contains two layers with a GELU non-linearity
+  mlp_drop: Dropout [dropout] @p39 Dropout, when used, is applied after every dense layer
+  res2: Residual add [residual] @p13 residual connections after every block (Wang et al., 2019
+ cls_out: Class token output (image representation) [pooling] @p12 whose state at the output of the Transformer encoder
+ head: Classification head [group] @p12 a classification head is attached to
+  mlp_head: MLP head, pre-training [mlp] {1 hidden layer, tanh} @p12 by a MLP with one hidden layer at pre-training time
+  lin_head: Linear head, fine-tuning [linear] {D x K, zero-initialized} @p15 we remove the pre-trained prediction head and attach a zero-initialized
+pretrain: Pre-training [group] {batch=4096} @p39 All models are trained with a batch size of 4096
+ loss: Supervised classification [loss] @p4 We train the model on image classification in supervised fashion
+ adam: Adam [optimizer] {beta1=0.9, beta2=0.999, weight decay=0.1} @p20 We train all models, including ResNets, using Adam
+finetune: Fine-tuning [group] {batch=512, resolution=384} @p15 and fine-tune to (smaller) downstream tasks
+ bench: ImageNet, CIFAR, Pets, Flowers, VTAB [data] @p17 We transfer the models trained on these dataset
+ ft_res: Higher resolution, interpolated position embeddings [preprocess] @p15 We therefore perform 2D interpolation of the pre-trained position embeddings
+ sgd: SGD with momentum [optimizer] {momentum=0.9} @p40 fine-tune all ViT models using SGD with a momentum
+eval: Evaluation [group] @p21 We report results on downstream datasets either through few-shot
+ ft_acc: Fine-tuning accuracy [metric] @p21 Fine-tuning accuracies capture the performance of each model
+ fewshot: Linear few-shot accuracy [metric] | Regularized least-squares on frozen features. @p21 obtained by solving a regularized least-squares regression problem
+data -> resize -> patchify : H x W x C
+patchify -> patch_emb : N x (P^2 C)
+patch_emb -> cls : N x D
+cls -> pos -> emb_drop : (N+1) x D
+emb_drop -> ln1 : (N+1) x D
+ln1 -> attn_w -> wsum -> proj
+proj -> res1 : (N+1) x D
+emb_drop ~> res1
+res1 -> ln2 -> mlp -> mlp_drop -> res2 : (N+1) x D
+res1 ~> res2
+res2 -> cls_out : D
+cls_out -> mlp_head
+cls_out -> lin_head
+mlp_head -> loss
+loss => adam
+bench -> ft_res
+ft_res ?> pos
+lin_head => sgd
+lin_head -> ft_acc
+cls_out -> fewshot

@@ -85,6 +85,10 @@
           <button type="button" class="btn btn-ghost" id="paste-load">Use this text</button>
         </details>
         <button type="button" class="linkish" id="sample-btn">Or try a sample: a short Transformer summary</button>
+        <div class="rail-examples" id="examples-rail" hidden>
+          <p id="examples-rail-h">Or open an example drawing, prepared in advance:</p>
+          <ul class="rail-examples-list" aria-labelledby="examples-rail-h"></ul>
+        </div>
       </div>
       <div id="paper-card" class="paper-card" hidden>
         <svg class="icon icon-l"><use href="#i-file"/></svg>
@@ -126,6 +130,11 @@
         </ol>
         <button type="button" class="btn btn-chalk" id="draw-btn" disabled><svg class="icon"><use href="#i-chalk"/></svg>Draw the data flow</button>
         <p class="hint" id="draw-hint">Add a paper first.</p>
+        <div class="examples" id="examples-empty" hidden>
+          <h4 class="examples-h" id="examples-empty-h">No key? Open an example</h4>
+          <p class="examples-sub">Drawn in advance from the paper, not by the agents. Every citation is checked again in your browser. No AI call.</p>
+          <ul class="examples-list" aria-labelledby="examples-empty-h"></ul>
+        </div>
       </div>
       <div class="board-note" id="board-note" hidden>
         <svg class="icon"><use href="#i-link"/></svg>

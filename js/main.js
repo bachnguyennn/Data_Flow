@@ -6,6 +6,7 @@ import { GraphView } from "./graph-view.js";
 import { loadPdfjs } from "./pdf.js";
 import { CATEGORIES, categoryOf, visibleGraph, maxDepth, toMermaid, toOutline, toDsl } from "./graph-model.js";
 import { shareUrl, readShareParams } from "./share.js";
+import { loadExamples, exampleUrl, exampleFor, hasExampleMarker, sameGraphText } from "./examples.js";
 
 const page = App.page;
 const $ = (sel) => document.querySelector(sel);
@@ -331,6 +332,7 @@ class Empty {
     $("#empty-title").textContent = hasPaper ? "Ready to draw" : "Put a paper on the board";
     const keyStep = $("#step-key");
     keyStep.classList.toggle("done", !Assistant.needsKey());
+    $("#examples-empty-h").textContent = Assistant.needsKey() ? "No key? Open an example" : "Or open an example";
   }
 }
 
@@ -564,8 +566,9 @@ class Exporter {
 
 /** A short note on the board, such as "Opened from a shared link". */
 class Note {
-  static show(text) {
+  static show(text, { example = false } = {}) {
     $("#board-note-text").textContent = text;
+    $("#board-note > .icon use").setAttribute("href", example ? "#i-chalk" : "#i-link");
     $("#board-note").hidden = false;
     announce(text);
   }
@@ -574,6 +577,34 @@ class Note {
   }
   static start() {
     $("#board-note-close").addEventListener("click", Note.hide);
+  }
+}
+
+/**
+ * Example drawings for visitors with no AI key: links on the empty board and in the paper
+ * rail. Each opens a share link with the example marker; see examples.js.
+ */
+class Examples {
+  static async start() {
+    const list = await loadExamples();
+    if (!list.length) return;
+    const base = Share.base();
+    const fill = (ul, make) => {
+      ul.replaceChildren();
+      for (const e of list) {
+        const href = exampleUrl(base, e, e.graphText);
+        if (!href) continue;
+        const id = e.arxiv.replace(/v\d+$/, "");
+        ul.append(h("li", {}, make(href, e, id)));
+      }
+      return ul.children.length > 0;
+    };
+    $("#examples-empty").hidden = !fill($("#examples-empty .examples-list"), (href, e, id) =>
+      h("a", { class: "example", href, "aria-label": `${e.title}, arXiv ${id}: open the example drawing` },
+        h("span", { class: "ex-title" }, e.title), h("span", { class: "ex-id" }, `arXiv:${id}`)));
+    $("#examples-rail").hidden = !fill($("#examples-rail .rail-examples-list"), (href, e, id) =>
+      h("a", { href, "aria-label": `${e.short || e.title}, arXiv ${id}: open the example drawing of ${e.title}` }, e.short || e.title, " ", h("span", { class: "ex-id" }, id)));
+    Empty.update();
   }
 }
 
@@ -671,8 +702,20 @@ class Share {
 
   /** Open a shared link from the address, if there is one. */
   static async open() {
-    const { arxiv, graphText } = readShareParams(location);
+    const params = readShareParams(location);
+    const { arxiv } = params;
+    let { graphText } = params;
     if (!arxiv) return;
+    // An example link is labelled as one only when its drawing is the shipped example
+    // file for that paper, so a hand-edited link cannot borrow the example label.
+    let example = false;
+    if (hasExampleMarker(location)) {
+      const shipped = await exampleFor(arxiv);
+      if (shipped && (!graphText || sameGraphText(graphText, shipped.graphText))) {
+        example = true;
+        graphText = shipped.graphText;
+      }
+    }
     Share.opening = true;
     try {
       $("#paper-error").hidden = true;
@@ -684,7 +727,7 @@ class Share {
         r = { ok: false, reason: "Check your connection and reload the page." };
       }
       if (!r.ok) {
-        Side.error(`This shared link opens arXiv:${arxiv}, but the paper could not be loaded. ${r.reason}`);
+        Side.error(`This ${example ? "example" : "shared link"} opens arXiv:${arxiv}, but the paper could not be loaded from arXiv. ${r.reason}`);
         return;
       }
       if (!graphText) {
@@ -694,7 +737,9 @@ class Share {
         if (drawn.ok) {
           const lost = drawn.parse_errors ? ` ${drawn.parse_errors.length} line(s) of the drawing could not be read and were left out.` : "";
           const r = page.report;
-          Note.show(`Opened from a shared link. Citations were checked again in your browser: ${r.grounded} cited, ${r.inferred.length} inferred.${lost}`);
+          const counts = `${r.grounded} cited, ${r.inferred.length} inferred.${lost}`;
+          if (example) Note.show(`Example drawing — prepared in advance, not drawn by the agents just now. Every citation is checked again in your browser: ${counts}`, { example: true });
+          else Note.show(`Opened from a shared link. Citations were checked again in your browser: ${counts}`);
         } else {
           Note.show("Opened the paper from a shared link, but its drawing could not be read. Press Draw the data flow to draw it again.");
         }
@@ -918,6 +963,7 @@ ChatLinks.start();
 Side.levels();
 Empty.update();
 Share.start();
+Examples.start();
 document.addEventListener("dataflow:assistant-ready", (e) => Assistant.ready(e.detail));
 if (window.__dataflowAssistant) Assistant.ready(window.__dataflowAssistant);
 $("#draw-btn").addEventListener("click", () => Assistant.ask(DRAW_REQUEST));
