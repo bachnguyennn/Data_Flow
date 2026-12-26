@@ -5,9 +5,36 @@
 import { Paper } from "./paper.js";
 import { classifyLink, loadPaperFromLink } from "./paper-link.js";
 import { normalizeGraph, expandToDepth, maxDepth, ancestors, countChildren, depthOf, CATEGORIES, categoryOf } from "./graph-model.js";
+// Namespace import: parseDsl is read at call time, so this module loads even with an
+// older graph-model.js.
+import * as GraphModel from "./graph-model.js";
 
 const NOOP_UI = { paper() {}, graph() {}, select() {}, expand() {}, busy() {} };
 const HISTORY_LIMIT = 10;
+
+/** Budgets for website_get_method_pack, in characters of passage text (about 4 per token). */
+export const PACK_LIMITS = { total: 11000, perSection: 2400, abstract: 600, minFill: 0.5 };
+/** Search results: how many by default, at most, and how much of each passage. */
+export const SEARCH_LIMITS = { default: 3, max: 6, text: 600 };
+const PACK_QUERY = "architecture layer encoder decoder input output embedding attention loss training dataset";
+const PACK_RELEVANT = new RegExp(`\\b(?:${[
+  "method", "methodology", "model", "architecture", "approach", "framework", "network", "encoder", "decoder",
+  "training", "objective", "loss", "data", "dataset", "pre-?processing", "implementation", "set-?up",
+  "hyper-?parameter", "attention", "embedding", "layer", "module", "block", "backbone", "output", "inference",
+  "pipeline", "pre-?training", "fine-?tuning", "overview",
+].join("|")})s?\\b`, "i");
+// Never packed: what the drawing does not need. related work, conclusions and the like
+// still show in omitted_sections; references and acknowledgements do not.
+const PACK_SKIP = /^(abstract|related work|prior work|background and related work|conclusions?|conclusions? and future work|future work|discussion and conclusions?|summary and conclusions?|limitations|broader impacts?|ethics statement|references|bibliography|acknowledg(e)?ments?)\b/i;
+const PACK_HIDDEN = /^(abstract|references|bibliography|acknowledg(e)?ments?)\b/i;
+const LEVEL_NAMES = ["pipeline", "model", "blocks", "layers"];
+
+/** Cut text at a word boundary, marking the cut with an ellipsis. */
+function clip(text, max) {
+  if (text.length <= max) return text;
+  const cut = text.lastIndexOf(" ", max - 1);
+  return `${text.slice(0, cut > max * 0.6 ? cut : max - 1)}…`;
+}
 
 export class DataFlowPage {
   constructor() {
@@ -20,6 +47,9 @@ export class DataFlowPage {
     this.selected = null;
     this.version = 0;
     this.ui = NOOP_UI;
+    // Passage ids whose text an agent already got in this task, so search does not send
+    // them again. Reset when a task starts over: paper load, overview, method pack, render.
+    this.shown = new Set();
   }
 
   /** Load a parsed paper. Clears any graph from an earlier paper. */
@@ -34,6 +64,7 @@ export class DataFlowPage {
     this.history = [];
     this.expanded = new Set();
     this.selected = null;
+    this.shown = new Set();
     this.version += 1;
     this.ui.paper(this.paperSummary());
     this.ui.graph(null);
@@ -76,6 +107,7 @@ export class DataFlowPage {
     this.report = null;
     this.history = [];
     this.selected = null;
+    this.shown = new Set();
     this.version += 1;
     this.ui.paper(null);
     this.ui.graph(null);
@@ -92,6 +124,7 @@ export class DataFlowPage {
   /** What the agents read first: the paper outline and what the board shows now. */
   getOverview() {
     const p = this.paper;
+    this.shown = new Set();
     const overview = { paper_loaded: !!p };
     if (!p) {
       overview.note = "No paper is loaded. The visitor adds one with the Paper panel on the left (upload a PDF, paste a link or text, or try the sample), or gives you an arXiv link or id for website_load_paper_link.";
@@ -124,45 +157,181 @@ export class DataFlowPage {
     };
   }
 
-  search(query, max = 5) {
-    if (!this.paper) return { ok: false, reason: "No paper is loaded yet. Ask the visitor to add one in the Paper panel." };
-    const hits = this.paper.search(query, Math.max(1, Math.min(8, max)));
+  /**
+   * What the architect reads to draw: the abstract and the sections that describe the
+   * method, model, data and training, with passage ids to cite. Sections are picked by
+   * heading, then by a fixed BM25 query; papers with weak headings get their best
+   * matching passages instead. Deterministic, and capped near PACK_LIMITS.total chars.
+   */
+  methodPack(limits = PACK_LIMITS) {
+    const p = this.paper;
+    if (!p) return { ok: false, paper_loaded: false, reason: "No paper is loaded. The visitor adds one in the Paper panel or gives an arXiv link." };
+    const L = { ...PACK_LIMITS, ...limits };
+    const byNumber = new Map(p.sections.filter((s) => s.number).map((s) => [s.number, s]));
+    // A numbered subsection takes its relevance from its own heading or any parent's.
+    const lineage = (s) => {
+      const out = [s];
+      const parts = s.number ? s.number.split(".") : [];
+      for (let i = parts.length - 1; i > 0; i -= 1) {
+        const parent = byNumber.get(parts.slice(0, i).join("."));
+        if (parent) out.push(parent);
+      }
+      return out;
+    };
+    const skipped = (s) => lineage(s).some((x) => PACK_SKIP.test(x.title));
+    const relevant = (s) => !skipped(s) && lineage(s).some((x) => PACK_RELEVANT.test(x.title));
+    const score = new Map(p.search(PACK_QUERY, p.passages.length).map((h) => [h.passage.id, h.score]));
+    const sectionScore = (s) => s.passageIds.reduce((m, id) => Math.max(m, score.get(id) || 0), 0);
+
+    const picked = new Map(); // section id -> {ids: [], chars, truncated}
+    let used = 0;
+    const take = (s, ids, perSection) => {
+      const entry = picked.get(s.id) || { ids: [], chars: 0, clipTo: new Map() };
+      for (const id of ids) {
+        if (entry.ids.includes(id)) continue;
+        const room = Math.min(perSection - entry.chars, L.total - used);
+        const len = p.passage(id).text.length;
+        if (len > room) {
+          // Only a section's first passage may be clipped, so one long passage still fits.
+          if (entry.ids.length === 0 && room >= 400) {
+            entry.ids.push(id);
+            entry.clipTo.set(id, room);
+            entry.chars += room;
+            used += room;
+          }
+          break;
+        }
+        entry.ids.push(id);
+        entry.chars += len;
+        used += len;
+      }
+      if (entry.ids.length) picked.set(s.id, entry);
+    };
+    // Breadth first: every relevant section's first passage, best sections first, then
+    // their second passages, and so on, so a long section cannot crowd out the rest.
+    const ranked = p.sections.filter(relevant).sort((a, b) => sectionScore(b) - sectionScore(a) || p.sections.indexOf(a) - p.sections.indexOf(b));
+    const full = new Set();
+    for (let round = 0; full.size < ranked.length && L.total - used >= 400; round += 1) {
+      for (const s of ranked) {
+        if (full.has(s.id)) continue;
+        const before = picked.get(s.id)?.ids.length || 0;
+        if (round < s.passageIds.length && L.total - used >= 400) take(s, [s.passageIds[round]], L.perSection);
+        const after = picked.get(s.id)?.ids.length || 0;
+        if (after === before) full.add(s.id);
+      }
+    }
+    // Weak headings: fill with the passages that best match the drawing query. A short
+    // paper whose relevant sections are simply small is not filled.
+    const available = p.passages.filter((x) => !skipped(p.section(x.sectionId))).reduce((n, x) => n + x.text.length, 0);
+    if (used < Math.min(L.total, available) * L.minFill) {
+      const hits = p.passages.filter((x) => (score.get(x.id) || 0) > 0 && !skipped(p.section(x.sectionId)))
+        .sort((a, b) => score.get(b.id) - score.get(a.id));
+      for (const x of hits) {
+        if (L.total - used < 400) break;
+        take(p.section(x.sectionId), [x.id], L.total);
+      }
+    }
+    const sections = [];
+    const omitted = [];
+    for (const s of p.sections) {
+      const entry = picked.get(s.id);
+      if (entry) {
+        const order = entry.ids.slice().sort((a, b) => s.passageIds.indexOf(a) - s.passageIds.indexOf(b));
+        const passages = order.map((id) => {
+          const text = p.passage(id).text;
+          return { id, text: entry.clipTo.has(id) ? clip(text, entry.clipTo.get(id)) : text };
+        });
+        const truncated = entry.ids.length < s.passageIds.length || entry.clipTo.size > 0;
+        sections.push({ section_id: s.id, title: p.sectionLabel(s.id), passages, truncated: truncated || undefined });
+      } else if (!PACK_HIDDEN.test(s.title)) {
+        omitted.push({ section_id: s.id, title: p.sectionLabel(s.id) });
+      }
+    }
+    this.shown = new Set(sections.flatMap((s) => s.passages.map((x) => x.id)));
     return {
       ok: true,
-      query,
-      results: hits.map(({ passage }) => ({
+      paper_loaded: true,
+      title: p.title,
+      abstract: p.abstract(L.abstract),
+      sections,
+      omitted_sections: omitted,
+      note: "Cite with @pN and words copied exactly from these passages. Read or search only for something essential that is missing.",
+    };
+  }
+
+  search(query, max = SEARCH_LIMITS.default) {
+    if (!this.paper) return { ok: false, reason: "No paper is loaded yet. Ask the visitor to add one in the Paper panel." };
+    const want = Math.max(1, Math.min(SEARCH_LIMITS.max, Number(max) || SEARCH_LIMITS.default));
+    const results = [];
+    let fresh = 0;
+    for (const { passage } of this.paper.search(query, want + 8)) {
+      if (fresh >= want) break;
+      // Text the agent already has (pack, section or earlier search) is named, not resent.
+      if (this.shown.has(passage.id)) {
+        results.push({ passage_id: passage.id, note: "already shown" });
+        continue;
+      }
+      this.shown.add(passage.id);
+      fresh += 1;
+      results.push({
         passage_id: passage.id,
         section: this.paper.sectionLabel(passage.sectionId),
         page: passage.page,
-        text: passage.text.slice(0, 900),
-      })),
-      note: hits.length ? undefined : "No passage matched. Try the paper's own terms or fewer words.",
+        text: clip(passage.text, SEARCH_LIMITS.text),
+      });
+    }
+    return {
+      ok: true,
+      query,
+      results,
+      note: results.length ? undefined : "No passage matched. Try the paper's own terms or fewer words.",
     };
   }
 
   readSection(sectionId, maxChars = 7000) {
     if (!this.paper) return { ok: false, reason: "No paper is loaded yet. Ask the visitor to add one in the Paper panel." };
     const s = this.paper.section(sectionId);
-    if (!s) return { ok: false, reason: `There is no section "${sectionId}". Use a section_id from website_get_paper_overview.` };
+    if (!s) return { ok: false, reason: `There is no section "${sectionId}". Use a section_id from the paper's section list.` };
     const passages = [];
     let used = 0;
     for (const id of s.passageIds) {
       const p = this.paper.passage(id);
       if (used + p.text.length > maxChars && passages.length) break;
       passages.push({ passage_id: p.id, page: p.page, text: p.text });
+      this.shown.add(p.id);
       used += p.text.length;
     }
     return { ok: true, section: this.paper.sectionLabel(s.id), passages, truncated: passages.length < s.passageIds.length };
   }
 
   /**
-   * Draw a graph from the agent. Checks every quote against the paper; nodes without a
-   * found quote are drawn hatched as inferred. The previous graph can be restored.
+   * Draw a graph from the agent: graph text ({graph: "<text>"}, see graph-model.js
+   * parseDsl) or the older object form {title, nodes, edges}. Checks every quote against
+   * the paper; nodes without a found quote are drawn hatched as inferred. Lines that
+   * cannot be read are skipped and returned as parse_errors. The previous graph can be
+   * restored. A clean drawing carries end_agent_with, which ends the drawing agent's turn
+   * with that summary and no further model call.
    */
   render(args) {
     if (!this.paper) return { ok: false, reason: "No paper is loaded yet. Ask the visitor to add one in the Paper panel, then draw." };
-    const result = normalizeGraph(args, this.paper);
-    if (!result.ok) return result;
+    let input = args;
+    let parseErrors = [];
+    if (args && typeof args.graph === "string") {
+      if (typeof GraphModel.parseDsl !== "function") return { ok: false, reason: "This page cannot read graph text yet." };
+      const parsed = GraphModel.parseDsl(args.graph);
+      const errors = Array.isArray(parsed.errors) ? parsed.errors : [];
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          reason: parsed.reason || `The graph text could not be drawn${errors.length ? `: ${errors.length} line(s) have errors` : ""}. Fix them and call again with the whole graph.`,
+          errors: errors.slice(0, 5),
+        };
+      }
+      input = parsed.graph;
+      parseErrors = errors;
+    }
+    const result = normalizeGraph(input, this.paper);
+    if (!result.ok) return parseErrors.length ? { ...result, parse_errors: parseErrors.slice(0, 5) } : result;
     if (this.graph) {
       this.history.push({ graph: this.graph, report: this.report, level: this.level });
       if (this.history.length > HISTORY_LIMIT) this.history.shift();
@@ -172,19 +341,39 @@ export class DataFlowPage {
     this.level = Math.min(1, maxDepth(this.graph));
     this.expanded = expandToDepth(this.graph, this.level);
     this.selected = null;
+    this.shown = new Set();
     this.version += 1;
     this.ui.graph(this.graph, { animate: true });
     const r = result.report;
-    return {
+    const notes = [];
+    if (parseErrors.length) notes.push(`${parseErrors.length} line(s) could not be read and were left out. Send the whole graph again with them fixed.`);
+    if (r.quotes_not_found.length) notes.push("These nodes' anchors were not found word for word in the paper, so they are drawn as inferred. To cite them, copy the exact words from the passage.");
+    const out = {
       ok: true,
       drawn: { title: this.graph.title, nodes: r.nodes, edges: r.edges, levels: r.max_depth + 1 },
       cited_leaves: r.grounded,
       inferred_leaves: r.inferred,
       quotes_not_found: r.quotes_not_found,
-      note: r.quotes_not_found.length
-        ? "These nodes' quotes were not found word for word in the paper, so they are drawn as inferred. To cite them, search again and copy the exact words."
-        : undefined,
+      parse_errors: parseErrors.length ? parseErrors.slice(0, 5) : undefined,
+      citation_mismatch: r.citation_mismatch && r.citation_mismatch.length ? r.citation_mismatch : undefined,
+      note: notes.length ? notes.join(" ") : undefined,
     };
+    if (!parseErrors.length && !r.quotes_not_found.length) out.end_agent_with = this.drawSummary();
+    return out;
+  }
+
+  /** One short factual line about the drawing, for the agent that asked for it. */
+  drawSummary() {
+    const g = this.graph;
+    const r = this.report;
+    const inferred = r.inferred.length
+      ? `, ${r.inferred.length} inferred: ${r.inferred.slice(0, 6).join(", ")}${r.inferred.length > 6 ? "…" : ""}`
+      : ", none inferred";
+    const levels = LEVEL_NAMES.slice(0, Math.min(r.max_depth + 1, LEVEL_NAMES.length)).join(", ");
+    const top = g.nodes.filter((n) => !n.parent).map((n) => n.label);
+    const head = `Drew "${clip(g.title, 60)}": ${r.nodes} nodes (${r.grounded} cited ${r.grounded === 1 ? "leaf" : "leaves"}${inferred}). Levels: ${levels}.`;
+    const flow = ` Pipeline: ${top.join(" → ")}.`;
+    return clip(head.length + flow.length <= 300 ? head + flow : head, 300);
   }
 
   undo() {

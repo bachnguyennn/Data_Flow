@@ -19,8 +19,8 @@ Paper (PDF / arXiv link / text) ──► parsed in the browser ──► sectio
                                                                    │
 Visitor ──► dataflow_guide (front agent)                           │ website_* site actions
               ├─► paper_reader     search_paper, read_section ─────┤
-              ├─► graph_architect  search_paper, read_section,     │
-              │                    render_dataflow ────────────────┤──► quote check ──► board (Cytoscape + ELK)
+              ├─► graph_architect  get_method_pack, render_dataflow│──► quote check ──► board (Cytoscape + ELK)
+              │                    (search/read only if missing) ──┤
               └─► focus_node, get_paper_overview ──────────────────┘
 ```
 
@@ -28,14 +28,15 @@ Visitor ──► dataflow_guide (front agent)                           │ web
 | --- | --- |
 | `dataflow_guide` | Talks to the visitor. Sends drawing requests to the architect and questions about the paper to the reader. Explains what is on the board. |
 | `paper_reader` | Answers questions from the paper's text, with quotes, sections and pages. |
-| `graph_architect` | Reads the method sections and draws the whole graph in one `render_dataflow` call. |
+| `graph_architect` | Reads the method pack and draws the whole graph in one `render_dataflow` call. A clean drawing ends its turn without another model call. |
 
 | Site action | Effect | What it does |
 | --- | --- | --- |
 | `get_paper_overview` | read | Title, abstract, sections, and what the board shows now |
-| `search_paper` | read | BM25 search over the paper's passages |
+| `get_method_pack` | read | One call with what drawing needs: title, short abstract, and the method, model, data and training sections (picked by heading, then by a fixed BM25 query) with passage ids, about 11,000 characters at most; lists the sections left out |
+| `search_paper` | read | BM25 search over the paper's passages: 3 results by default (at most 6), 600 characters each; passages the agent already got come back as "already shown" |
 | `read_section` | read | One whole section with passage ids |
-| `render_dataflow` | write | Checks the graph (ids, parents, edges), verifies every quote, and draws it. Can be undone with **Undo drawing**. |
+| `render_dataflow` | write | Takes the graph as compact text (one line per node or edge, `@pN anchor` citations), checks it, verifies every anchor, and draws it. Unreadable lines are skipped and reported. Can be undone with **Undo drawing**. |
 | `focus_node` | write | Selects a node, opens the blocks around it, and returns its details and source passage |
 | `load_paper_link` | write | Loads an arXiv paper from a link or id the visitor gives in the chat (arXiv only) |
 
@@ -46,6 +47,17 @@ https://bachnguyennn.github.io/Data_Flow/data_flow
 ```
 
 Another site that calls it gets no site tools, because there is no paper loaded there, so the assistant points its visitors to this page.
+
+### Token budget
+
+One "Draw the data flow" request on a 10-page paper, counted with the o200k tokenizer on a simulated run:
+
+| | Model calls | Input tokens | Output tokens |
+| --- | --- | --- | --- |
+| Before: guide reads the overview, architect reads the overview, 2 sections and 4 searches, renders JSON, then writes a summary | 12 | 54,183 | 3,014 |
+| Now: guide → architect: `get_method_pack` → `render_dataflow` (graph text) → done | 4 | about 7,750 | about 1,370 |
+
+What changed: the method pack replaces the overview, section reads and searches with one capped read; the graph is drawn from line text instead of a JSON schema (the format is taught once, in the architect's instructions); a clean drawing returns `end_agent_with`, so the architect's turn ends without a summary call; shared rules are shorter and visitor-facing rules go only to the guide. If the architect still needs a search, or must fix a drawing, a run costs about 12,000–13,000 input tokens.
 
 ## Using it
 

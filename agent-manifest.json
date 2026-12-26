@@ -74,6 +74,7 @@
     "bridge": "./bridge/action-bridge.html",
     "agentTools": [
       "get_paper_overview",
+      "get_method_pack",
       "search_paper",
       "read_section",
       "render_dataflow",
