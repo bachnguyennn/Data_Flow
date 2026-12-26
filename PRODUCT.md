@@ -30,10 +30,10 @@ The visitor has the paper open (PDF) in another tab or on paper, and uses Data F
 
 ## Capabilities and Constraints
 
-- Input: PDF upload (parsed in the browser) or pasted text. arXiv links are not supported in the MVP (no CORS on arXiv, no proxy).
+- Input: PDF upload (parsed in the browser), arXiv links or ids (arxiv.org sends CORS headers on /html and /pdf, so the browser fetches them directly), PDF links from hosts that allow it, or pasted text.
 - Inference: bring-your-own-key, with hosted Otari as the default router. No publisher-funded proxy yet.
-- Agents: front agent `dataflow_guide`, plus `paper_reader` (grounded paper search) and `graph_architect` (builds the graph JSON and renders it through a site action).
-- Output: interactive graph (pan, zoom, expand/collapse, click to inspect with source quote), export to PNG / SVG / Mermaid / JSON.
+- Agents: front agent `dataflow_guide`, plus `paper_reader` (grounded paper search) and `graph_architect` (reads a method pack and writes the graph as compact line text, rendered through a site action). Other sites can call the network and use arXiv-based bridge actions; the guide can call partner sites after a consent card.
+- Output: interactive graph (pan, zoom, expand/collapse, click to inspect with source quote), export to PNG / SVG / Mermaid / JSON, and share links that reopen a drawing with no model call.
 - No server, no accounts, no storage of papers beyond the browser tab.
 - Peer composition: publish the network to other agent sites first; calling a peer network is a later milestone.
 
