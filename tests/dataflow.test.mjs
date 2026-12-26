@@ -160,12 +160,78 @@ test("page operations: refuse without a paper, render, undo, focus, levels", () 
   assert.deepEqual(page.citedSections().map((s) => s.section).slice(0, 2), ["§2 Data and Preprocessing", "§3.1 Embeddings and Positional Encoding"]);
 });
 
-test("every agentTools action is registered with the right effect", async () => {
-  const manifest = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../agent-manifest.json", import.meta.url), "utf8"));
+// Actions only bridge/bridge-actions.js shares with other sites: the page has none of them.
+const BRIDGE_ONLY = ["read_arxiv_method_pack", "search_arxiv_paper", "check_arxiv_graph"];
+
+test("every agentTools action is registered by the page or shared by the bridge, with the right effect", async () => {
+  const { readFile, access } = await import("node:fs/promises");
+  const manifest = JSON.parse(await readFile(new URL("../agent-manifest.json", import.meta.url), "utf8"));
   const defs = [];
   registerActions({ register: (d) => defs.push(d) });
-  assert.deepEqual(defs.map((d) => d.name).sort(), [...manifest.actions.agentTools].sort());
+  const page = defs.map((d) => d.name);
+  assert.deepEqual([...page, ...BRIDGE_ONLY].sort(), [...manifest.actions.agentTools].sort());
+  for (const name of BRIDGE_ONLY) assert.ok(!page.includes(name), `${name} is shared by the bridge only`);
   const effects = Object.fromEntries(defs.map((d) => [d.name, d.effect]));
-  assert.deepEqual(effects, { get_paper_overview: "read", get_method_pack: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write", load_paper_link: "write" });
-  for (const d of defs) assert.ok(d.description.length < 700, `${d.name} description is short`);
+  assert.deepEqual(effects, { get_paper_overview: "read", get_method_pack: "read", search_paper: "read", read_section: "read", render_dataflow: "write", focus_node: "write", load_paper_link: "irreversible" });
+  for (const d of defs) {
+    assert.ok(d.description.length < 700, `${d.name} description is short`);
+    assert.equal(d.availability ?? "local-only", "local-only", `${d.name} stays on this page`);
+    if (d.effect !== "read") assert.match(d.description, /only when the visitor (asks|gives)/, `${d.name} says it runs only when the visitor asks`);
+  }
+  // The bridge registers the shared reads, when another worker's file is in place.
+  const bridgeFile = new URL("../bridge/bridge-actions.js", import.meta.url);
+  const hasBridge = await access(bridgeFile).then(() => true, () => false);
+  if (hasBridge) {
+    const shared = [];
+    (await import("../bridge/bridge-actions.js")).registerActions({ register: (d) => shared.push(d) });
+    for (const name of BRIDGE_ONLY) {
+      const d = shared.find((x) => x.name === name);
+      assert.ok(d, `the bridge shares ${name}`);
+      assert.equal(d.effect, "read");
+      assert.equal(d.availability, "bridge");
+    }
+  }
+});
+
+test("the front agent names no website tool; sub-agents know the arXiv fallback", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const net = JSON.parse(await readFile(new URL("../data_flow.network.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(await readFile(new URL("../agent-manifest.json", import.meta.url), "utf8"));
+  const strings = net.commondefs.replacement_strings;
+  const expand = (text) => text.replace(/\{(\w+)\}/g, (m, k) => (k in strings ? strings[k] : m));
+  const agent = (name) => net.tools.find((t) => t.name === name);
+  assert.doesNotMatch(expand(agent("dataflow_guide").instructions), /website_[a-z]/, "the guide's instructions name no website_* tool");
+  assert.match(strings.visitor_rules, /Status "cancelled"/);
+  for (const name of ["paper_reader", "graph_architect"]) {
+    assert.match(agent(name).instructions, /website_read_arxiv_method_pack/);
+    assert.ok(agent(name).tools.includes("website_read_arxiv_method_pack"));
+  }
+  assert.ok(agent("graph_architect").tools.includes("website_check_arxiv_graph"));
+  assert.deepEqual(net.metadata.sample_queries, manifest.networks[0].sample_queries);
+  assert.ok(net.metadata.sample_queries.some((q) => /^Load arXiv 1706\.03762 and draw its data flow\.$/.test(q)));
+  assert.ok(net.metadata.sample_queries.some((q) => /run this model on my own data/.test(q)), "one query the site declines");
+  for (const q of net.metadata.sample_queries) {
+    assert.doesNotMatch(q, /\b(this|the) (paper|node|block)\b(?!.*arXiv)/i, `"${q}" works with no paper loaded`);
+  }
+});
+
+test("load_paper_link dialog: refuses non-arXiv input, says plainly what is lost", async () => {
+  const { AssistantMount } = await import("../site.js");
+  const { App } = await import("../js/app.js");
+  const item = (link) => ({ action: "load_paper_link", origin: "http://localhost", effect: "irreversible", arguments: { link } });
+  App.page.clearPaper();
+  assert.match(AssistantMount.dialogContent(item("https://example.com/paper.pdf")).refusal, /not an arXiv id or link/);
+  const empty = AssistantMount.dialogContent(item("https://arxiv.org/abs/1706.03762"));
+  assert.equal(empty.refusal, undefined);
+  assert.equal(empty.title, "Load this paper?");
+  assert.match(empty.sentence, /Load arXiv:1706\.03762\. No paper is loaded yet/);
+  assert.equal(empty.details["Paper to load"], "arXiv:1706.03762 (https://arxiv.org/abs/1706.03762)");
+  assert.ok(empty.confirm && empty.decline && empty.confirm !== empty.decline);
+  App.page.loadText(SAMPLE, { source: "sample" });
+  App.page.render(sampleGraph());
+  const full = AssistantMount.dialogContent(item("1512.03385"));
+  assert.equal(full.title, "Replace the paper?");
+  assert.equal(full.sentence, "Load arXiv:1512.03385. Your current drawing will be cleared.");
+  assert.match(full.details["Current drawing"], /undo history will be cleared/);
+  App.page.clearPaper();
 });

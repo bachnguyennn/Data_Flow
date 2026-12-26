@@ -1,7 +1,9 @@
-// Mounts the assistant inside the existing page. Load it with:
+// Mounts the assistant in the page's assistant section (#agent-app in index.html):
 //   <script type="module" src="site.js"></script>
-// The page needs the mount markup from assistant-section.html.
-// Data Flow has no irreversible actions, so reviewDetails() needs no page import.
+// reviewDetails() below reads the page object that js/app.js keeps. This module imports
+// js/app.js by the same URL the page loads it from (js/main.js), so both share one state.
+import { App } from "./js/app.js";
+import { parseArxiv } from "./js/paper-link.js";
 
 /**
  * Boots the browser runtime in the page's assistant section.
@@ -18,10 +20,17 @@ export class AssistantMount {
 
   /**
    * The confirmation dialog's words for each irreversible action. Name each button after
-   * what it does, so that "Cancel" never has two meanings. With no irreversible action,
-   * leave this empty.
+   * what it does, so that "Cancel" never has two meanings. dialogWords() fits the title
+   * and sentence to what the page holds now.
    */
-  static DIALOGS = {};
+  static DIALOGS = {
+    load_paper_link: {
+      title: "Replace the paper?",
+      sentence: "The assistant wants to load a paper from arXiv. Your current drawing will be cleared.",
+      confirm: "Load the paper",
+      decline: "Keep the current paper",
+    },
+  };
 
   /**
    * Boot the runtime and report the result in the status line.
@@ -188,8 +197,15 @@ export class AssistantMount {
       // The dialog then opens the exact call, and the visitor decides.
       console.error("Could not add details to the confirmation dialog", error);
     }
+    let words = {};
+    try {
+      words = AssistantMount.dialogWords(item.action, item.arguments) || {};
+    } catch (error) {
+      console.error("Could not fit the confirmation dialog's words", error);
+    }
     return {
       ...AssistantMount.DIALOGS[item.action],
+      ...words,
       details: details,
       refusal: details.refusal,
       exact: `${item.action} on ${item.origin} (${item.effect})\n${JSON.stringify(item.arguments, null, 2)}`,
@@ -207,19 +223,58 @@ export class AssistantMount {
    * :return: Details by label, {refusal: reason}, or {} when the action has none.
    */
   static reviewDetails(action, args) {
-    // Data Flow has no irreversible actions. Kept for the template's shape:
-    // if (action === "<irreversible_action>") {
-    //   const check = App.page.checkOrder(args);
-    //   if (!check.ok) {
-    //     return {refusal: check.reason};
-    //   }
-    //   return {
-    //     "Items": check.items,
-    //     "Total": check.total,
-    //     "Name": args.name,
-    //   };
-    // }
+    if (action === "load_paper_link") {
+      return AssistantMount.linkDetails(args);
+    }
     return {};
+  }
+
+  /**
+   * Give the details of loading an arXiv paper: which paper, what it replaces and what
+   * happens to the drawing. A link that is not arXiv is refused before any dialog, with
+   * the same reason the action itself gives.
+   *
+   * :param args: The load_paper_link arguments.
+   * :return: Details by label, or {refusal: reason}.
+   */
+  static linkDetails(args) {
+    const arxiv = parseArxiv(args && args.link);
+    if (!arxiv) {
+      return { refusal: "That is not an arXiv id or link, so nothing was loaded. Ask the visitor to upload the PDF or paste its link in the Paper panel." };
+    }
+    const page = App.page;
+    const ref = `${arxiv.id}${arxiv.version || ""}`;
+    return {
+      "Paper to load": `arXiv:${ref} (https://arxiv.org/abs/${ref})`,
+      "Current paper": page.paper ? page.paper.title : "None. No paper is loaded yet.",
+      "Current drawing": page.graph
+        ? `"${page.graph.title}" and its undo history will be cleared.`
+        : "None. Nothing is drawn yet.",
+    };
+  }
+
+  /**
+   * Fit the dialog's title and sentence to the page: say plainly when nothing would be
+   * lost.
+   *
+   * :param action: The action name.
+   * :param args: The action's arguments.
+   * :return: The title and sentence to use instead of DIALOGS', or {} to keep them.
+   */
+  static dialogWords(action, args) {
+    if (action !== "load_paper_link") {
+      return {};
+    }
+    const arxiv = parseArxiv(args && args.link);
+    const label = arxiv ? `arXiv:${arxiv.id}${arxiv.version || ""}` : "this paper";
+    const page = App.page;
+    if (!page.paper) {
+      return { title: "Load this paper?", sentence: `Load ${label}. No paper is loaded yet, so nothing will be lost.`, decline: "Don't load it" };
+    }
+    if (!page.graph) {
+      return { sentence: `Load ${label} in place of "${page.paper.title}". Nothing is drawn yet, so no drawing will be lost.` };
+    }
+    return { sentence: `Load ${label}. Your current drawing will be cleared.` };
   }
 
   /**

@@ -34,10 +34,10 @@ Data Flow follows the [Worldwide Agentic Web MVP spec](https://github.com/cogniz
 | Agent network file | `data_flow.hocon` (Neuro SAN HOCON) built to `data_flow.network.json`, public with CORS |
 | Manifest and discovery | `agent-manifest.json`, `links.json`, `agent-mcp.json`, `.well-known/nsdeploy*.json` |
 | Runtime in the browser | `runtime/`, the agentic-web reference runtime, with two small additions described below |
-| Interface for people and agents | The board and chat on the page; seven site actions exposed to the agents as `website_*` tools |
+| Interface for people and agents | The board and chat on the page; seven site actions exposed to the agents as `website_*` tools, plus three arXiv reads the bridge shares with other sites |
 | LLM and key settings | Bring your own key, stored only in the visitor's browser. Hosted [Otari](https://otari.ai) with `alibaba/qwen3.8-flash` is the default; OpenAI, OpenRouter, Anthropic and other OpenAI-compatible routers also work |
 | Interacting with the website | Agents read the paper and draw on the board through site actions |
-| Being called by other sites | The network is published at `https://bachnguyennn.github.io/Data_Flow/data_flow`. A caller gets the paper agents but no site tools, since no paper is loaded on its side, so the assistant points its visitors to this page |
+| Being called by other sites | The network is published at `https://bachnguyennn.github.io/Data_Flow/data_flow`. A caller sends a request with an arXiv id and gets back a cited answer, or a checked graph as Mermaid with a link that opens it on Data Flow (see below) |
 
 ### Agents
 
@@ -67,7 +67,23 @@ Visitor ──► dataflow_guide (front agent)                           │ web
 | `read_section` | read | One whole section with passage ids |
 | `render_dataflow` | write | Takes the graph as compact text, verifies every citation, and draws it. Unreadable lines are skipped and reported back. **Undo drawing** reverts it. |
 | `focus_node` | write | Selects a node, opens the blocks around it, and returns its details and source sentence |
-| `load_paper_link` | write | Loads an arXiv paper from a link or id given in the chat (arXiv only, so text inside a paper cannot send the agents to other sites) |
+| `load_paper_link` | irreversible | Loads an arXiv paper from a link or id given in the chat (arXiv only, so text inside a paper cannot send the agents to other sites). It replaces the paper and clears the board and its undo history, so the page asks the visitor first |
+
+The method pack and the overview carry a `paper_id`. `render_dataflow` must send it back, and the page refuses a drawing made from a paper the visitor has since replaced: "The visitor loaded a different paper while you were working. Read the method pack again." The page's own buttons and share links draw without it.
+
+The front agent's instructions name no `website_*` tool. Each tool's description says when to call it, so when another site runs this network, its model is never told about tools it does not have.
+
+### Being called by other sites
+
+Another agentic site can add `https://bachnguyennn.github.io/Data_Flow/data_flow` as a partner. Nothing is loaded on the caller's page, so the paper tools above are not offered there. Instead, Data Flow's bridge (`bridge/bridge-actions.js`, loaded by `bridge/action-bridge.html` on this origin) shares three read-only actions with every site (`callerOrigins: "*"`, since they return only public arXiv text):
+
+| Shared action | Input | What the caller's agents get |
+| --- | --- | --- |
+| `read_arxiv_method_pack` | `arxiv_id` | The same method pack as on the page, for any arXiv paper, fetched in the bridge frame |
+| `search_arxiv_paper` | `arxiv_id`, `query`, `max_results` | Passages with ids, sections and text to quote |
+| `check_arxiv_graph` | `arxiv_id`, `graph` | `ok`, `cited`, `inferred`, `quotes_not_found`, `parse_errors`, `mermaid` and an `open_url` that opens the paper on Data Flow, with the drawing when it fits in the link |
+
+A caller asks, for example, "Draw the data flow of arXiv 1706.03762." The guide passes it to `graph_architect`, which reads the pack, writes graph text, checks it with `check_arxiv_graph` instead of drawing, and returns a short cited summary, the Mermaid text and the open link. Questions go to `paper_reader`, which answers with quotes and the arXiv link. A request without an arXiv id gets a request for one. The model calls run on the caller's visitor's key, as the spec requires.
 
 ## Keeping it cheap: the graph as text
 
@@ -124,6 +140,18 @@ These parts are written so other agentic sites can reuse them:
 2. **Add a key:** open **AI model settings** on the right. Your key stays in this browser and goes only to the provider you choose.
 3. **Draw:** press **Draw the data flow**, or ask in the chat. Click nodes to inspect them, change **Level**, toggle **Text view**, and **Export** when you are done.
 
+### Sample queries
+
+Each works as the first message of a new chat, with nothing loaded. They are the same in `data_flow.hocon` and `agent-manifest.json`; the build checks that.
+
+- Load arXiv 1706.03762 and draw its data flow.
+- Load arXiv 1706.03762, then tell me which optimizer and learning-rate schedule it uses, with the exact settings.
+- Load arXiv 1512.03385, draw it, and show me the residual block: what goes in and what comes out?
+- How do I give you a paper, and what will you draw from it?
+- Can you run this model on my own data and tell me its accuracy? (The site cannot, and says so.)
+
+Loading an arXiv paper from the chat opens a confirmation dialog first ("Replace the paper?", or "Load this paper?" when nothing is loaded yet).
+
 **Privacy:** papers are parsed in your browser and never uploaded to this site. The passages the agents read, and your messages, go to the AI provider you pick. On a shared computer, use **Delete setup** in the settings and close the tab.
 
 ## Run locally
@@ -140,9 +168,11 @@ On `localhost` the runtime also keeps your key in a cookie that any local site c
 ## Tests and checks
 
 ```shell
-node --test "tests/*.test.mjs"   # parsing, search, citations, graph text, method pack, page operations
+node --test "tests/*.test.mjs"   # parsing, search, citations, graph text, method pack, page operations, end to end
 node tools/agentify-website/scripts/build_network.mjs data_flow.hocon --manifest agent-manifest.json --check
 ```
+
+`tests/e2e.test.mjs` runs the real runtime's agent loop (`runtime/runner.js`) with this network, the real site actions and the sample paper, driven by a scripted model instead of a provider. A drawing takes exactly 4 model calls (guide → architect → method pack → render, and the render's `end_agent_with` ends the architect), each agent is offered only its own tools, a stale `paper_id` is refused, and every call stays under 16,000 characters of system prompt and tool definitions (about 5,900 at most today).
 
 The conformance check from the agentic-web repo (`conformance/check_site.mjs`) passes Stage 1 against the live site. Every published file passes, and the page runs the network, calls a grounded site action, and sends the key only to the router.
 
@@ -159,7 +189,8 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 | `js/graph-view.js` | The board: Cytoscape rendering, ELK layout, draw-on animation, SVG export |
 | `js/app.js` | The page object shared by the page's buttons and the site actions, including the method pack |
 | `js/main.js` | Wires the page object to the board, rails and assistant |
-| `site.js`, `site-actions.js` | Boots the agent runtime and registers the site actions |
+| `site.js`, `site-actions.js` | Boots the agent runtime, shows the confirmation dialog for loading a paper, and registers the site actions |
+| `bridge/bridge-actions.js` | The arXiv reads shared with other agentic sites |
 | `data_flow.hocon` → `data_flow.network.json` | The agent network (source → built) |
 | `agent-manifest.json`, `links.json`, `agent-mcp.json`, `.well-known/`, `bridge/` | Public agentic-web files |
 | `runtime/` | The agentic-web reference runtime, with the two additions above |
@@ -174,6 +205,8 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 - **Text only.** Only the text of a PDF is read. Figures, images and scanned pages are not; for a scan, paste the text.
 - **Coverage.** The architect works from the method pack plus any searches it makes, so a component described somewhere unusual can be missed. Ask for it by name.
 - **Write actions.** Drawing and selecting run without a confirmation dialog. Both only change the board and can be undone.
+- **Loading a paper from the chat is irreversible.** It replaces the paper and clears the drawing and its undo history, so the browser shows a dialog first. If the visitor declines, nothing changes and the assistant does not retry. A link that is not arXiv is refused before any dialog.
+- **Partners get arXiv only.** Other sites can use the shared reads with an arXiv id. They cannot draw on a visitor's Data Flow board; they get Mermaid text and a link instead.
 - **Public instructions.** The agents' instructions are public in the network file, as the spec requires.
 
 ## License

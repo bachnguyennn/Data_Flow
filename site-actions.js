@@ -3,6 +3,8 @@
 // "actions.agentTools" become model tools, called website_<name>.
 // Every action wraps an operation of the page object in js/app.js, which the page's own
 // buttons also use. Operations refuse with {ok: false, reason} and change nothing.
+// Each description says when to call its tool: the agents' instructions name tools only
+// where they must, because another site that runs this network gets other tools.
 import { App, SEARCH_LIMITS } from "./js/app.js";
 // Namespace import: dslInputSchema is read at call time, so this module loads even with
 // an older graph-model.js.
@@ -28,7 +30,7 @@ class SiteActions {
   static overviewAction() {
     return {
       name: "get_paper_overview",
-      description: "Read the paper the visitor loaded on this page: title, abstract and the list of sections with their section_id, plus what the board shows now (node ids, which are cited). Call it first in each turn that needs the paper or the board: the visitor can change both on the page. If paper_loaded is false, ask the visitor to add a paper in the Paper panel.",
+      description: "Read the paper the visitor loaded on this page: title, abstract and the list of sections with their section_id, plus what the board shows now (node ids, which are cited). Call it first in each turn that needs the paper or the board, such as a question about a node: the visitor can change both on the page. If paper_loaded is false, ask the visitor to add a paper in the Paper panel or give an arXiv link.",
       effect: "read",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       execute: () => App.page.getOverview(),
@@ -38,7 +40,7 @@ class SiteActions {
   static methodPackAction() {
     return {
       name: "get_method_pack",
-      description: "Read what drawing the loaded paper needs in one call: title, abstract, and the method, model, data and training sections with passage ids (pN) to cite. omitted_sections lists the sections left out. If paper_loaded is false, no paper is loaded.",
+      description: "Read what drawing the loaded paper needs in one call: paper_id, title, abstract, and the method, model, data and training sections with passage ids (pN) to cite. omitted_sections lists the sections left out. Pass paper_id to website_render_dataflow. If paper_loaded is false, no paper is loaded.",
       effect: "read",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       execute: () => App.page.methodPack(),
@@ -83,36 +85,39 @@ class SiteActions {
   static renderAction() {
     return {
       name: "render_dataflow",
-      description: "Draw the data-flow graph on the board from graph text in the format your instructions give, replacing the current drawing (the visitor can undo). The site checks each @pN anchor against the paper and draws nodes without a found anchor as inferred. Returns counts and inferred nodes, or errors to fix.",
+      description: "Draw the data-flow graph on the board, replacing the current drawing (the visitor can undo). Run it only when the visitor asks for a drawing or a change to it. Pass the method pack's paper_id. The site checks each @pN anchor and draws nodes without a found anchor as inferred. Returns counts and inferred nodes, or errors to fix.",
       effect: "write",
       inputSchema: SiteActions.renderSchema(),
-      execute: (args) => App.page.render(args),
+      // requirePaperId: refuse a drawing of a paper the visitor has since replaced.
+      execute: (args) => App.page.render(args, { requirePaperId: true }),
     };
   }
 
   /**
-   * {graph: string}. The format is taught once, in the architect's instructions
-   * (data_flow.hocon graph_rules, from graph-model.js DSL_GUIDE), so the schema does not
-   * repeat it on every model call.
+   * {graph: string, paper_id: string}. The format is taught once, in the architect's
+   * instructions (data_flow.hocon graph_rules, from graph-model.js DSL_GUIDE), so the
+   * schema does not repeat it on every model call. paper_id is the method pack's, so the
+   * page can refuse a drawing of a paper the visitor has since replaced.
    */
   static renderSchema() {
-    if (typeof GraphModel.dslInputSchema === "function") {
-      const schema = GraphModel.dslInputSchema();
-      schema.properties.graph.description = "The whole graph as text, in the format your instructions give.";
-      return schema;
-    }
+    const base = typeof GraphModel.dslInputSchema === "function"
+      ? GraphModel.dslInputSchema()
+      : { type: "object", additionalProperties: false, required: ["graph"], properties: { graph: { type: "string", minLength: 1, maxLength: 20000 } } };
     return {
-      type: "object",
-      additionalProperties: false,
-      required: ["graph"],
-      properties: { graph: { type: "string", minLength: 1, maxLength: 20000, description: "The whole graph as text." } },
+      ...base,
+      required: [...(base.required || []), "paper_id"],
+      properties: {
+        ...base.properties,
+        graph: { ...base.properties.graph, description: "The whole graph as text, in the format your instructions give." },
+        paper_id: { type: "string", minLength: 1, maxLength: 24, description: "The paper_id from the method pack." },
+      },
     };
   }
 
   static focusAction() {
     return {
       name: "focus_node",
-      description: "Select one node on the board for the visitor, opening the blocks around it, and return its details: shapes, parameters, the cited quote and the full source passage. Call it when the visitor asks about or wants to see a specific component, with an id from website_get_paper_overview's board.nodes.",
+      description: "Select one node on the board for the visitor, opening the blocks around it, and return its details: shapes, parameters, the cited quote and the full source passage. Run it only when the visitor asks about or wants to see a specific component, with an id from website_get_paper_overview's board.nodes.",
       effect: "write",
       inputSchema: {
         type: "object",
@@ -129,8 +134,10 @@ class SiteActions {
   static linkAction() {
     return {
       name: "load_paper_link",
-      description: "Load an arXiv paper onto the page from the arXiv link or id the visitor gave you (for example 1706.03762 or https://arxiv.org/abs/1706.03762). It replaces the current paper and clears the board. Only arXiv is accepted here; for other papers ask the visitor to upload the PDF or paste a link in the Paper panel. Returns the paper's title and size, or ok false with a reason.",
-      effect: "write",
+      description: "Load an arXiv paper onto the page. Run it only when the visitor gives an arXiv link or id (such as 1706.03762 or https://arxiv.org/abs/1706.03762) in this turn, then continue with their request. It replaces the current paper and clears the board and its undo history, so the browser asks the visitor first; do not ask in chat. Only arXiv: for other papers, ask the visitor to upload the PDF or paste its link in the Paper panel. Returns the title and size, or ok false with a reason.",
+      // Irreversible: the board and its undo history are lost, so the page's dialog
+      // (site.js DIALOGS) asks the visitor before it runs.
+      effect: "irreversible",
       inputSchema: {
         type: "object",
         additionalProperties: false,

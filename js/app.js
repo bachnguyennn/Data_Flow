@@ -28,6 +28,18 @@ const PACK_RELEVANT = new RegExp(`\\b(?:${[
 const PACK_SKIP = /^(abstract|related work|prior work|background and related work|conclusions?|conclusions? and future work|future work|discussion and conclusions?|summary and conclusions?|limitations|broader impacts?|ethics statement|references|bibliography|acknowledg(e)?ments?)\b/i;
 const PACK_HIDDEN = /^(abstract|references|bibliography|acknowledg(e)?ments?)\b/i;
 const LEVEL_NAMES = ["pipeline", "model", "blocks", "layers"];
+/** What render() says when an agent draws from a paper the visitor has since replaced. */
+export const STALE_PAPER = "The visitor loaded a different paper while you were working. Read the method pack again.";
+
+/** A short, stable id for one loaded paper: FNV-1a of its title, size and load number. */
+function paperIdFor(paper, loads) {
+  let h = 0x811c9dc5;
+  for (const ch of `${paper.title}|${paper.words}|${loads}`) {
+    h ^= ch.codePointAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `pp${h.toString(36)}`;
+}
 
 /** Cut text at a word boundary, marking the cut with an ellipsis. */
 function clip(text, max) {
@@ -46,6 +58,9 @@ export class DataFlowPage {
     this.level = 0;
     this.selected = null;
     this.version = 0;
+    // Counts paper loads, so loading the same paper twice still gives a new paper_id.
+    this.loads = 0;
+    this.paperId = null;
     this.ui = NOOP_UI;
     // Passage ids whose text an agent already got in this task, so search does not send
     // them again. Reset when a task starts over: paper load, overview, method pack, render.
@@ -58,6 +73,8 @@ export class DataFlowPage {
       return { ok: false, reason: "No readable text was found. If the PDF is a scan, paste the text instead." };
     }
     this.paper = paper;
+    this.loads += 1;
+    this.paperId = paperIdFor(paper, this.loads);
     this.paperLink = null;
     this.graph = null;
     this.report = null;
@@ -103,6 +120,7 @@ export class DataFlowPage {
 
   clearPaper() {
     this.paper = null;
+    this.paperId = null;
     this.graph = null;
     this.report = null;
     this.history = [];
@@ -129,6 +147,7 @@ export class DataFlowPage {
     if (!p) {
       overview.note = "No paper is loaded. The visitor adds one with the Paper panel on the left (upload a PDF, paste a link or text, or try the sample), or gives you an arXiv link or id for website_load_paper_link.";
     } else {
+      overview.paper_id = this.paperId;
       overview.paper = {
         title: p.title,
         source: p.source,
@@ -251,6 +270,7 @@ export class DataFlowPage {
     return {
       ok: true,
       paper_loaded: true,
+      paper_id: this.paperId,
       title: p.title,
       abstract: p.abstract(L.abstract),
       sections,
@@ -311,9 +331,20 @@ export class DataFlowPage {
    * cannot be read are skipped and returned as parse_errors. The previous graph can be
    * restored. A clean drawing carries end_agent_with, which ends the drawing agent's turn
    * with that summary and no further model call.
+   *
+   * options.requirePaperId: set by the agents' render_dataflow action. The call must then
+   * carry the paper_id the agent read, so a drawing of a paper the visitor has since
+   * replaced is refused. The page's own callers (share links, buttons) leave it unset.
    */
-  render(args) {
+  render(args, options = {}) {
     if (!this.paper) return { ok: false, reason: "No paper is loaded yet. Ask the visitor to add one in the Paper panel, then draw." };
+    if (args && typeof args === "object" && "paper_id" in args) {
+      const { paper_id: paperId, ...rest } = args;
+      if (options.requirePaperId && paperId !== this.paperId) return { ok: false, reason: STALE_PAPER };
+      args = rest;
+    } else if (options.requirePaperId) {
+      return { ok: false, reason: "paper_id is missing. Read the method pack and pass its paper_id." };
+    }
     let input = args;
     let parseErrors = [];
     if (args && typeof args.graph === "string") {

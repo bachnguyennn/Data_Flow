@@ -13,10 +13,10 @@
         "graph"
       ],
       "sample_queries": [
-        "Draw the data flow of this paper: the overall pipeline, with the model architecture nested inside it and tensor shapes where the paper gives them.",
-        "What loss function and optimizer does the paper use, and with which settings?",
-        "Show me the attention block and explain what goes in and out of it.",
-        "Why is this node marked as inferred?",
+        "Load arXiv 1706.03762 and draw its data flow.",
+        "Load arXiv 1706.03762, then tell me which optimizer and learning-rate schedule it uses, with the exact settings.",
+        "Load arXiv 1512.03385, draw it, and show me the residual block: what goes in and what comes out?",
+        "How do I give you a paper, and what will you draw from it?",
         "Can you run this model on my own data and tell me its accuracy?"
       ]
     }
@@ -30,7 +30,7 @@
   "peer_policy": {
     "mode": "closed",
     "deny_origins": [],
-    "note": "Local agents and page-local actions only."
+    "note": "Local agents and page-local actions only. Other sites that run this network get the arXiv reads bridge/bridge-actions.js shares."
   },
   "agent_mcp": {
     "protocol": "nsdeploy-agent-mcp/v1",
@@ -79,7 +79,10 @@
       "read_section",
       "render_dataflow",
       "focus_node",
-      "load_paper_link"
+      "load_paper_link",
+      "read_arxiv_method_pack",
+      "search_arxiv_paper",
+      "check_arxiv_graph"
     ]
   }
 }
