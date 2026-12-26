@@ -153,6 +153,8 @@ const BASE_CSS = PRESENTATION_CSS + `
 .ns-agents h3{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--ns-muted,#888)}
 .ns-status{font-size:13px;color:var(--ns-fg,#333);display:flex;align-items:center;gap:8px;min-height:20px}
 .ns-status[hidden]{display:none!important}
+.ns-usage{font-size:11px;color:var(--ns-muted,#888);font-variant-numeric:tabular-nums}
+.ns-usage[hidden]{display:none!important}
 .ns-status .ns-spin{width:12px;height:12px;border:2px solid var(--ns-primary,#2563eb);border-top-color:transparent;border-radius:50%;animation:ns-spin .8s linear infinite;display:none}
 .ns-status.busy .ns-spin{display:inline-block}
 @keyframes ns-spin{to{transform:rotate(360deg)}}
@@ -331,7 +333,22 @@ const KIND_TAG = {
   remote_call: "REMOTE CALL",
   mcp_call: "MCP",
   tool_result: "RESULT",
+  usage: "USAGE",
 };
+
+// One line about a message's token totals (the {kind:"usage", phase:"turn"} trace event):
+// "Last turn: 12 calls · 9,840 in (6,100 cached) · 1,210 out".
+export function formatUsageLine(usage) {
+  if (!usage) return "";
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  const calls = `${n(usage.calls)} ${usage.calls === 1 ? "call" : "calls"}`;
+  if (usage.input == null && usage.output == null) {
+    return `Last turn: ${calls} · usage not reported by this provider`;
+  }
+  const cached = usage.cached != null ? ` (${n(usage.cached)} cached)` : "";
+  const partial = usage.partial ? ` · ${n(usage.reportedCalls)} of ${n(usage.calls)} calls reported` : "";
+  return `Last turn: ${calls} · ${n(usage.input)} in${cached} · ${n(usage.output)} out${partial}`;
+}
 
 export function mountApp(root, { engine, trace, manifest, connect = null }) {
   const style = document.createElement("style");
@@ -450,6 +467,7 @@ export function mountApp(root, { engine, trace, manifest, connect = null }) {
       <h3>Agents working for you</h3>
       <div class="ns-status" id="ns-status" hidden><span class="ns-spin"></span><span id="ns-status-text">Ready when you are.</span></div>
       <div id="ns-anodes"></div>
+      <div class="ns-usage" id="ns-usage" role="status" aria-live="polite" hidden></div>
     </aside>`;
   const devHtml = `
     <aside class="ns-dev">
@@ -581,7 +599,7 @@ export function mountApp(root, { engine, trace, manifest, connect = null }) {
       updateRow(rows, ev);
     } else if (ev.phase === "update") {
       // stream chunk: append to the active bot bubble handled via onAnswerDelta
-    } else if (ev.phase === "note") {
+    } else if (ev.phase === "note" || ev.kind === "usage") {
       addRow(rows, ev, "•");
     }
     renderNodes(nodesEl, net, activeAgents, activeOrigins);
@@ -819,6 +837,7 @@ export function mountApp(root, { engine, trace, manifest, connect = null }) {
   const anodesEl = root.querySelector("#ns-anodes");
   const statusEl = root.querySelector("#ns-status");
   const statusText = root.querySelector("#ns-status-text");
+  const usageEl = root.querySelector("#ns-usage");
   const labelOf = (host) => nodeMeta.get(host)?.label || host;
   const ensureRemoteNode = (host, { brand = "", network = "", url = "" } = {}) => {
     if (!host || host === localHost) return null;
@@ -913,6 +932,11 @@ export function mountApp(root, { engine, trace, manifest, connect = null }) {
           meta.icon = b.icon;
         }
         renderANodes();
+      }
+    } else if (ev.kind === "usage" && ev.phase === "turn") {
+      if (usageEl) {
+        usageEl.textContent = formatUsageLine(ev);
+        usageEl.hidden = !usageEl.textContent;
       }
     } else if (ev.phase === "end" && ev.kind === "run") {
       for (const k of nodeStatus.keys()) if (nodeStatus.get(k) === "active") nodeStatus.set(k, "done");
@@ -1838,6 +1862,7 @@ function rowLabel(ev) {
     case "mcp_call": detail = `${escapeHtml(ev.method || "")} <span class="ns-meta">@ ${escapeHtml(ev.peerOrigin || "")}</span>`; break;
     case "tool_result": detail = `${escapeHtml(ev.tool || "")} <span class="ns-meta">${escapeHtml((ev.preview || "").slice(0, 80))}</span>`; break;
     case "presentation_proposal": detail = `${escapeHtml(ev.agent || "")} <span class="ns-meta">${Number(ev.presentation?.components?.length) || 0} components</span>`; break;
+    case "usage": detail = escapeHtml(formatUsageLine(ev)); break;
     default: detail = "";
   }
   return `<span class="ns-tag">${escapeHtml(tag)}</span>${detail}`;

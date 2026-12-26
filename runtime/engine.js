@@ -10,7 +10,7 @@ import { LlmClient } from "./llm.js";
 import { ToolSandbox } from "./sandbox.js";
 import { TraceBus } from "./trace.js";
 import { fetchManifest, fetchText, resolveUrl, RemoteRegistry } from "./remote.js";
-import { DeadlineClock, runAgent, toolFailure } from "./runner.js";
+import { DeadlineClock, newTurnUsage, runAgent, toolFailure, turnUsageSummary } from "./runner.js";
 import { McpClient } from "./mcp.js";
 import { fallbackModel, normalizeModelName } from "./model.js";
 import { interactionMessage } from "./cruse.js";
@@ -120,6 +120,7 @@ export class Engine {
     this.sandbox = new ToolSandbox({ workerUrl: this.sandboxWorkerUrl, trace: this.trace });
     this.top = null; // {network, base, bundleUrl, manifest, llm}
     this.agentRunner = null; // set by enableLangChain(); neuro-san-web owns the loop
+    this.lastUsage = null; // the last message's token totals (_reportUsage)
     this.history = []; // top-level conversation turns ([{role,content}]) across runs
     // Private context kept for this chat: the keys the front agent's
     // allow.to_upstream.sly_data names. In memory only, never in history or storage.
@@ -597,6 +598,15 @@ export class Engine {
     return stream;
   }
 
+  // Publish one message's token totals as a {kind:"usage", phase:"turn"} trace event and
+  // as engine.lastUsage (window.__nsweb.lastUsage), and return them.
+  _reportUsage(runSpan, composition) {
+    const summary = turnUsageSummary(composition.usage);
+    this.lastUsage = summary;
+    this.trace.note("usage", { phase: "turn", parent: runSpan, origin: hostOf(this.top.base), ...summary });
+    return summary;
+  }
+
   async runTurn(userText, { slyData, interaction, _streamToken, _turnControl } = {}) {
     if (!this.top) await this.loadTop();
     const runSpan = this.trace.start("run", { origin: hostOf(this.top.base), input: userText, streamToken: _streamToken });
@@ -609,6 +619,8 @@ export class Engine {
       agentCalls: 0,
       maxAgentCalls: 24,
       deadline: Date.now() + 90_000,
+      // Token counts of every model call in this message, here and in partner networks.
+      usage: newTurnUsage(),
     };
     // The message's model calls, here and in partner networks, stop at its deadline.
     composition.clock = new DeadlineClock(composition);
@@ -643,10 +655,12 @@ export class Engine {
       }
       this.history.push({ role: "assistant", content: result.text + (result.presentation ? `\n\nCRUSE presentation turn: ${runSpan}\n\`\`\`cruse-ui\n${JSON.stringify(result.presentation)}\n\`\`\`` : "") });
       if (this.history.length > 24) this.history = this.history.slice(-24); // bound tokens
+      result.usage = this._reportUsage(runSpan, composition);
       this.trace.end(runSpan, { answerPreview: result.text.slice(0, 300) });
       return result;
     } catch (err) {
       _turnControl?.close();
+      this._reportUsage(runSpan, composition);
       this.trace.fail(runSpan, err);
       throw err;
     } finally {

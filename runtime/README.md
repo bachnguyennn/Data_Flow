@@ -171,6 +171,22 @@ Edited files. Each one has a line near its top saying that it was changed:
   calls tools on every step until its steps run out fails, instead of giving an empty
   answer. The LangChain runner (`?runner=langchain`) still gives the empty answer: its
   loop is in the prebuilt `generated/agent-runner.bundle.js`.
+- `runner.js` lets a site action end its agent. When this site's own `website_*` action
+  succeeds with a result that has a non-empty string `end_agent_with`, the agent stops
+  after that step's tool calls and answers with that text, with no further model call.
+  The text reaches the calling agent, or the visitor, as a model's answer would. A
+  partner network's actions cannot do this, and guidance the visitor sent meanwhile still
+  goes to the model. The trace notes `agent_end_from_tool`, and the agent span ends with
+  `endedByTool`. The LangChain runner does not do this (prebuilt bundle).
+- `llm.js`, `runner.js`, `engine.js`, `ui.js` and `index.js` count a message's tokens.
+  `llm.js` asks a real router for usage (`stream_options.include_usage`) and reads the
+  last, choice-less usage chunk. A router that answers HTTP 400 about `stream_options` is
+  asked again once without it, and not sent it again this session. The engine adds up
+  every model call of the message, here and in partner networks, emits
+  `{kind:"usage", phase:"turn", calls, input, output, cached, reportedCalls, partial}`,
+  keeps it as `engine.lastUsage` (`window.__nsweb.lastUsage`) and returns it as the
+  result's `usage`. `ui.js` shows it under the agents. `browser://mock` and mock routers
+  are sent no `stream_options`.
 
 Private context. A value such as a booking code can go to the visitor without any model
 seeing it, as neuro-san's sly_data does. No model request ever holds sly_data.

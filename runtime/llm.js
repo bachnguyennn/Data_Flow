@@ -45,6 +45,15 @@ export function browserMockCompletion(messages = [], tools = []) {
   return { content, toolCalls: [], finishReason: "stop", usage: null, model: "neuro-san-mock-browser" };
 }
 
+// Routers (by base URL) that refused stream_options with HTTP 400 this session. Calls to
+// them go without it, so they report no usage but still work.
+const NO_STREAM_OPTIONS = new Set();
+
+// Whether an HTTP 400 reply body names the stream_options field.
+export function rejectsStreamOptions(status, text) {
+  return status === 400 && /stream_options|include_usage/i.test(String(text || ""));
+}
+
 //
 // In production this is @langchain/openai's ChatOpenAI pointed at a router base
 // URL. Here it is a direct fetch to any OpenAI-compatible endpoint (LiteLLM,
@@ -96,6 +105,12 @@ export class LlmClient {
       body.tools = tools;
       body.tool_choice = "auto";
     }
+    // Ask a real router for the token counts of the call in a last stream chunk, so the
+    // page can show what a turn cost. A router that refuses the field is retried without
+    // it once and then remembered (NO_STREAM_OPTIONS).
+    if (!this.mock && this.baseUrl !== "browser://mock" && !NO_STREAM_OPTIONS.has(this.baseUrl)) {
+      body.stream_options = { include_usage: true };
+    }
 
     try {
       if (this.baseUrl === "browser://mock") {
@@ -124,14 +139,26 @@ export class LlmClient {
       if (hostOf(this.baseUrl) === "api.anthropic.com") {
         headers["anthropic-dangerous-direct-browser-access"] = "true";
       }
-      const resp = await fetch(`${this.baseUrl}/chat/completions`, {
+      const send = () => fetch(`${this.baseUrl}/chat/completions`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         signal,
       });
+      let resp = await send();
+      let txt = null;
+      if (!resp.ok && body.stream_options) {
+        txt = await resp.text().catch(() => "");
+        if (rejectsStreamOptions(resp.status, txt)) {
+          NO_STREAM_OPTIONS.add(this.baseUrl);
+          delete body.stream_options;
+          this.trace?.update(span, { streamOptionsRefused: true });
+          resp = await send();
+          txt = null;
+        }
+      }
       if (!resp.ok) {
-        const txt = await resp.text().catch(() => "");
+        if (txt === null) txt = await resp.text().catch(() => "");
         // A publisher-funded router's plain-text refusal (its free allowance is used
         // up, say) is written for the visitor, so show it as it is. The trace keeps the
         // status, and an empty body falls back to the usual message.
@@ -197,7 +224,9 @@ export class LlmClient {
 
     const handleChunk = (json) => {
       if (json.model) model = json.model;
-      if (json.usage) usage = json.usage;
+      // With stream_options.include_usage the counts come in a last chunk whose choices
+      // are empty. Some routers repeat running counts in every chunk; the last one wins.
+      if (json.usage && typeof json.usage === "object") usage = json.usage;
       const choice = json.choices?.[0];
       if (!choice) return;
       const delta = choice.delta || {};
@@ -223,6 +252,18 @@ export class LlmClient {
       if (choice.finish_reason) finishReason = choice.finish_reason;
     };
 
+    const handleLine = (raw) => {
+      const line = raw.trim();
+      if (!line || !line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") return;
+      try {
+        handleChunk(JSON.parse(payload));
+      } catch {
+        /* ignore malformed keep-alive lines */
+      }
+    };
+
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -231,18 +272,14 @@ export class LlmClient {
         buf += dec.decode(value, { stream: true });
         let nl;
         while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl).trim();
+          const line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
-          if (!line || !line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          try {
-            handleChunk(JSON.parse(payload));
-          } catch {
-            /* ignore malformed keep-alive lines */
-          }
+          handleLine(line);
         }
       }
+      // A stream may end without a newline after its last chunk, often the usage one.
+      buf += dec.decode();
+      if (buf.trim()) handleLine(buf);
     } finally {
       signal?.removeEventListener("abort", cancel);
     }

@@ -179,6 +179,75 @@ export function runModelCallInTime(composition, turnControl, invoke) {
   });
 }
 
+// Token counts of one model call, from either an OpenAI-style usage object
+// (prompt_tokens, completion_tokens, prompt_tokens_details.cached_tokens) or LangChain's
+// usage_metadata (input_tokens, output_tokens, input_token_details.cache_read). null when
+// the provider reported none. cached is null when the provider did not say.
+export function normalizeUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const num = (...values) => {
+    for (const v of values) if (Number.isFinite(v)) return v;
+    return null;
+  };
+  const input = num(usage.prompt_tokens, usage.input_tokens);
+  const output = num(usage.completion_tokens, usage.output_tokens);
+  if (input === null && output === null) return null;
+  const cached = num(
+    usage.prompt_tokens_details?.cached_tokens,
+    usage.input_token_details?.cache_read,
+    usage.cache_read_input_tokens,
+  );
+  return { input: input || 0, output: output || 0, cached };
+}
+
+// A message's token totals, kept on its composition so the calls of every agent, on this
+// site and in partner networks, add up to one count.
+export function newTurnUsage() {
+  return { calls: 0, reportedCalls: 0, input: 0, output: 0, cached: 0, cachedReported: false };
+}
+
+// Count one finished model call into the message's totals.
+export function recordUsage(composition, usage) {
+  if (!composition) return;
+  const totals = composition.usage || (composition.usage = newTurnUsage());
+  totals.calls += 1;
+  const u = normalizeUsage(usage);
+  if (!u) return;
+  totals.reportedCalls += 1;
+  totals.input += u.input;
+  totals.output += u.output;
+  if (u.cached !== null) {
+    totals.cached += u.cached;
+    totals.cachedReported = true;
+  }
+}
+
+// The totals the page sees: { calls, input, output, cached }. input and output are null
+// when no call reported usage, cached when no call reported cached tokens. partial is
+// true when only some calls reported usage.
+export function turnUsageSummary(totals) {
+  const t = totals || newTurnUsage();
+  const reported = t.reportedCalls > 0;
+  return {
+    calls: t.calls,
+    input: reported ? t.input : null,
+    output: reported ? t.output : null,
+    cached: reported && t.cachedReported ? t.cached : null,
+    reportedCalls: t.reportedCalls,
+    partial: reported && t.reportedCalls < t.calls,
+  };
+}
+
+// The text a site action's result asks to end its agent with, or null. The site opts
+// in by putting a non-empty string field end_agent_with on the action's result. Only
+// this site's own website_* actions can end an agent; a partner network's cannot.
+export function endAgentText(ctx, entry, raw) {
+  if (!ctx?.isTop || entry?.kind !== "website") return null;
+  if (!raw || typeof raw !== "object" || raw.status !== "succeeded") return null;
+  const text = raw.result?.end_agent_with;
+  return typeof text === "string" && text.trim() ? text : null;
+}
+
 // A signal that aborts when either of two does, with that one's reason, and a function
 // that stops it following them once the call is over. AbortSignal.any does the first,
 // but Safari has it only from 17.4, and iPhones that stop at iOS 16 never get it.
@@ -517,8 +586,9 @@ export async function executeToolCalls(ctx, calls, parentSpan, chain, { maxConcu
           : `Error: unknown tool '${call.name}'`;
         const encoded = typeof raw === "string" ? raw : JSON.stringify(raw);
         const content = encoded ?? String(raw ?? "");
-        ctx.trace.end(span, { resultPreview: content.slice(0, 240) });
-        results[index] = { ...call, content, slyData: callCtx.slyData };
+        const endAgentWith = endAgentText(ctx, call.entry, raw);
+        ctx.trace.end(span, { resultPreview: content.slice(0, 240), ...(endAgentWith ? { endsAgent: true } : {}) });
+        results[index] = { ...call, content, slyData: callCtx.slyData, ...(endAgentWith ? { endAgentWith } : {}) };
       } catch (error) {
         const message = String(error?.message || error);
         const content = typeof error?.toolResult === "string"
@@ -760,7 +830,11 @@ export async function runAgent(ctx, agentName, userText, parentSpan, chain) {
     ? await ctx.externalRunner(local, agentName, userText, parentSpan, chain, {
       buildToolTable, dispatchToolCall, executeToolCalls, schemaFor, argsToText,
       applyPendingSteering,
-      runInterruptibleModelCall: (turnControl, invoke) => runModelCallInTime(ctx.composition, turnControl, invoke),
+      runInterruptibleModelCall: async (turnControl, invoke) => {
+        const attempt = await runModelCallInTime(ctx.composition, turnControl, invoke);
+        if (!attempt.interrupted) recordUsage(ctx.composition, attempt.value?.usage_metadata);
+        return attempt;
+      },
     })
     : await runAgentManual(local, agentName, userText, parentSpan, chain);
   const result = parseAgentResponse(raw, source);
@@ -805,6 +879,7 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
 
     let finalText = "";
     let answered = false;
+    let endedBy = null;
     for (let step = 0; step < maxSteps; step++) {
       if (isTopFrontMan) {
         applyPendingSteering(ctx.turnControl, (text) => messages.push({ role: "user", content: text }));
@@ -817,6 +892,7 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
         continue;
       }
       const res = attempt.value;
+      recordUsage(ctx.composition, res.usage);
       if (isTopFrontMan && ctx.turnControl?.pending.length) {
         step -= 1;
         continue;
@@ -838,6 +914,23 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
         messages.push({ role: "tool", tool_call_id: result.id, name: result.name, content: result.content });
         trace.note("tool_result", { parent: agentSpan, origin, tool: result.name, preview: result.content.slice(0, 200), type: ChatMessageType.AGENT_TOOL_RESULT });
       }
+      // Every call of this step has finished. A site action whose result carries
+      // end_agent_with ends the agent here with that text as its answer, as if the model
+      // had written it, without another model call.
+      // Guidance the visitor sent meanwhile goes to the model instead, as it would after
+      // a model answer.
+      const enders = toolResults.filter((result) => result.endAgentWith);
+      if (enders.length && !(isTopFrontMan && ctx.turnControl?.pending.length)) {
+        finalText = enders.map((result) => result.endAgentWith).join("\n\n");
+        answered = true;
+        trace.note("agent_end_from_tool", {
+          parent: agentSpan, origin, agent: agentName, invocation: ctx.invocation,
+          tools: enders.map((result) => result.name), answerChars: finalText.length,
+        });
+        if (isTopFrontMan) ctx.onAnswerDelta?.(finalText);
+        endedBy = enders.map((result) => result.name);
+        break;
+      }
     }
     // A model that called tools on every step never answered. Fail, so the caller does
     // not take an empty answer for one.
@@ -845,7 +938,7 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
       throw new Error(`Agent ${agentName} used all ${maxSteps} of its steps on tool calls and gave no answer.`);
     }
 
-    trace.end(agentSpan, { answerChars: finalText.length });
+    trace.end(agentSpan, { answerChars: finalText.length, ...(endedBy ? { endedByTool: endedBy } : {}) });
     return finalText;
   } catch (err) {
     trace.fail(agentSpan, err);

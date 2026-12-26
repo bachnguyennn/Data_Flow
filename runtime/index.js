@@ -110,7 +110,10 @@ export async function boot(rootSelector = "#app", opts = {}) {
     status.append(summary, detail, list); (root.querySelector(".ns-chat") || root).prepend(status);
   }
   // expose for debugging / e2e tests
-  if (typeof window !== "undefined") window.__nsweb = { engine, trace };
+  // lastUsage: the last message's token totals, { calls, input, output, cached, ... }.
+  if (typeof window !== "undefined") {
+    window.__nsweb = { engine, trace, get lastUsage() { return engine.lastUsage; } };
+  }
   return { engine, trace, actions: {
     register: definition => {
       const ref = engine.actions.register({ base: engine.top.base, network: engine.top.network.name }, definition);
