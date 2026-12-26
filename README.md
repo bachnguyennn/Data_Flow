@@ -176,6 +176,10 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 - **Write actions.** Drawing and selecting run without a confirmation dialog. Both only change the board and can be undone.
 - **Public instructions.** The agents' instructions are public in the network file, as the spec requires.
 
+## License
+
+Copyright 2026 Bach Nguyen. Data Flow is open source under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Third-party parts keep their own licenses, listed below.
+
 ## Credits and licenses
 
 - Agent runtime, build scripts and spec: [cognizant-ai-labs/agentic-web](https://github.com/cognizant-ai-labs/agentic-web) (Apache-2.0)
