@@ -38,6 +38,7 @@ Data Flow follows the [Worldwide Agentic Web MVP spec](https://github.com/cogniz
 | LLM and key settings | Bring your own key, stored only in the visitor's browser. Hosted [Otari](https://otari.ai) with `alibaba/qwen3.8-flash` is the default; OpenAI, OpenRouter, Anthropic and other OpenAI-compatible routers also work |
 | Interacting with the website | Agents read the paper and draw on the board through site actions |
 | Being called by other sites | The network is published at `https://bachnguyennn.github.io/Data_Flow/data_flow`. A caller sends a request with an arXiv id and gets back a cited answer, or a checked graph as Mermaid with a link that opens it on Data Flow (see below) |
+| Calling other sites | The guide can ask two partner sites, [Sketch Desk](https://sketch-desk.vercel.app/) (open the drawing as an editable whiteboard) and [Replication Desk](https://replication-desk.pages.dev/) (recheck a reported result's statistics), each only after the visitor allows it on a consent card. Both origins are in `allowed_peers`, with `peer_policy` closed (see [Linked sites](#linked-sites)) |
 
 ### Agents
 
@@ -71,7 +72,7 @@ Visitor ──► dataflow_guide (front agent)                           │ web
 
 The method pack and the overview carry a `paper_id`. `render_dataflow` must send it back, and the page refuses a drawing made from a paper the visitor has since replaced: "The visitor loaded a different paper while you were working. Read the method pack again." The page's own buttons and share links draw without it.
 
-The front agent's instructions name no `website_*` tool. Each tool's description says when to call it, so when another site runs this network, its model is never told about tools it does not have.
+The front agent's instructions name no `website_*` tool, apart from the template's partner rules, which say the partners' page links come from `website_get_paper_overview`. Each tool's description says when to call it, so when another site runs this network, its model is never told about tools it does not have.
 
 ### Being called by other sites
 
@@ -84,6 +85,23 @@ Another agentic site can add `https://bachnguyennn.github.io/Data_Flow/data_flow
 | `check_arxiv_graph` | `arxiv_id`, `graph` | `ok`, `cited`, `inferred`, `quotes_not_found`, `parse_errors`, `mermaid` and an `open_url` that opens the paper on Data Flow, with the drawing when it fits in the link |
 
 A caller asks, for example, "Draw the data flow of arXiv 1706.03762." The guide passes it to `graph_architect`, which reads the pack, writes graph text, checks it with `check_arxiv_graph` instead of drawing, and returns a short cited summary, the Mermaid text and the open link. Questions go to `paper_reader`, which answers with quotes and the arXiv link. A request without an arXiv id gets a request for one. The model calls run on the caller's visitor's key, as the spec requires.
+
+### Linked sites
+
+The guide (`dataflow_guide`) can hand a short request to two other agentic websites. It does so only when the visitor asks for what they offer, and only after the visitor allows it on the runtime's consent card. Other agents in the network never call a partner.
+
+| Partner | Network URL | Why | What Data Flow sends |
+| --- | --- | --- | --- |
+| Sketch Desk (Apache-2.0) | `https://sketch-desk.vercel.app/sketch_desk` | "Open this as a whiteboard I can edit": its bridge shares `render_diagram` with every site, which turns boxes and arrows into a share link that opens the diagram on Sketch Desk, plus Mermaid text | `Draw left to right: ` followed by `board.sketch`, a one-line version of the board that the page writes (such as `Transformer: Parallel corpus > Byte-pair encoding > Transformer > Cross-entropy; Adam`). It is at most 112 characters, so the whole request fits on the card |
+| Replication Desk (MIT) | `https://replication-desk.pages.dev/replication_desk` | "Is this improvement beyond seed noise?", "Does this p-value match the interval?": its bridge shares statistics checks with every site, such as `check_seed_gain`, `check_interval` and `check_results_text`. They are computed in its own code, not by a model | Only the numbers in question, which `paper_reader` quotes from the paper or the visitor types, such as `Is a gain from 0.812, 0.809, 0.815 to 0.815, 0.819, 0.821 across 3 seeds beyond seed noise?`. A seed check needs one score per seed |
+
+- **The consent card** shows the partner's label ("Sketch Desk whiteboard" or "Replication Desk statistics check"), its host and the first 140 characters of the request, before anything is sent. **Always allow** skips the card for that host until the page is reloaded. If the visitor declines, nothing is fetched and the guide says it did not ask.
+- **What a request holds.** The guide is told to keep requests under 140 characters and never to put names, emails, phone numbers or other personal details in them (the template's `partner_rules`). The runtime does not filter the text, so the visitor checks it on the card. A partner never gets the chat, the paper's text or `sly_data`: only the request.
+- **Where it runs and who pays.** The partner's network runs in this page, on the visitor's own model and key, with only the read actions its bridge shares. It never gets Data Flow's site actions. A call costs more than the card's token estimate, which counts only the request. Expect a few thousand tokens per call (the partner's instructions and tool definitions for its two or so model calls; an estimate, not a measurement).
+- **Limits.** One call per partner per visitor message, as the runtime enforces. The partners' page links come from `website_get_paper_overview` (`linked_sites`), so the guide always names the site and links to it.
+- **If a partner is down** or its files cannot be read, the tool returns an error, the guide says the partner did not answer, and the rest of Data Flow keeps working. A partner that accepts the connection but never answers leaves the chat waiting until the page is reloaded (a runtime limit).
+
+Both partners were checked with the skill's `check_partner.mjs` from this site's origin on 2026-12-26: CORS is open, the bridge loads, and the actions above are shared with `"*"`. A third candidate, Out of How Many? (`trial_desk`), was left out: its front agent first needs a page-only read that its bridge does not share.
 
 ## Keeping it cheap: the graph as text
 
@@ -172,9 +190,11 @@ node --test "tests/*.test.mjs"   # parsing, search, citations, graph text, metho
 node tools/agentify-website/scripts/build_network.mjs data_flow.hocon --manifest agent-manifest.json --check
 ```
 
-`tests/e2e.test.mjs` runs the real runtime's agent loop (`runtime/runner.js`) with this network, the real site actions and the sample paper, driven by a scripted model instead of a provider. A drawing takes exactly 4 model calls (guide → architect → method pack → render, and the render's `end_agent_with` ends the architect), each agent is offered only its own tools, a stale `paper_id` is refused, and every call stays under 16,000 characters of system prompt and tool definitions (about 5,900 at most today).
+`tests/partner.test.mjs` checks that the partner URLs, `link_labels`, `allowed_peers` and `linked_sites` agree and that `partner_rules` match the template. It also drives the runtime's partner path with a stub card and a stub partner: the card comes before any contact, a declined card fetches nothing, the partner gets only the request text (no site tools, no `sly_data`), and a second call to the same partner is skipped.
 
-The conformance check from the agentic-web repo (`conformance/check_site.mjs`) passes Stage 1 against the live site. Every published file passes, and the page runs the network, calls a grounded site action, and sends the key only to the router.
+`tests/e2e.test.mjs` runs the real runtime's agent loop (`runtime/runner.js`) with this network, the real site actions and the sample paper, driven by a scripted model instead of a provider. A drawing takes exactly 4 model calls (guide → architect → method pack → render, and the render's `end_agent_with` ends the architect), each agent is offered only its own tools, a stale `paper_id` is refused, and every call stays under 16,000 characters of system prompt and tool definitions (about 7,700 at most today, with the partner tools).
+
+The conformance check from the agentic-web repo (`conformance/check_site.mjs`) passes Stage 1 against the live site. Every published file passes, and the page runs the network, calls a grounded site action, asks before it contacts a partner (P5), and sends the key only to the router.
 
 To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Never edit `data_flow.network.json`, `agent-mcp.json`, `.well-known/` or `bridge/` by hand. Every push to `main` runs the checks and tests, then publishes only the site files to GitHub Pages (`.github/workflows/pages.yml`).
 
@@ -206,6 +226,7 @@ To change the agents, edit `data_flow.hocon` and rebuild without `--check`. Neve
 - **Coverage.** The architect works from the method pack plus any searches it makes, so a component described somewhere unusual can be missed. Ask for it by name.
 - **Write actions.** Drawing and selecting run without a confirmation dialog. Both only change the board and can be undone.
 - **Loading a paper from the chat is irreversible.** It replaces the paper and clears the drawing and its undo history, so the browser shows a dialog first. If the visitor declines, nothing changes and the assistant does not retry. A link that is not arXiv is refused before any dialog.
+- **Linked sites can be down.** Sketch Desk and Replication Desk are other people's sites. If one is down, the guide says so and Data Flow keeps working without it.
 - **Partners get arXiv only.** Other sites can use the shared reads with an arXiv id. They cannot draw on a visitor's Data Flow board; they get Mermaid text and a link instead.
 - **Public instructions.** The agents' instructions are public in the network file, as the spec requires.
 

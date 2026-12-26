@@ -21,7 +21,9 @@ const NETWORK = "data_flow";
 // Most characters one model call may send: the system prompt and every tool definition
 // (the skill's references/network_design.md, CALL_BUDGET).
 const CALL_BUDGET = 16000;
-const GUIDE_TOOLS = ["website_get_paper_overview", "website_load_paper_link", "website_focus_node", "paper_reader", "graph_architect"];
+// Then the two partner sites (tests/partner.test.mjs), offered under their tool names.
+const PARTNER_TOOLS = ["sketch_desk", "replication_desk"];
+const GUIDE_TOOLS = ["website_get_paper_overview", "website_load_paper_link", "website_focus_node", "paper_reader", "graph_architect", ...PARTNER_TOOLS];
 const ARCHITECT_TOOLS = ["website_get_method_pack", "website_search_paper", "website_read_section", "website_render_dataflow"];
 const ARXIV_TOOLS = ["website_read_arxiv_method_pack", "website_search_arxiv_paper", "website_check_arxiv_graph"];
 
@@ -158,7 +160,8 @@ test("called from another site: agents get only the arXiv reads the bridge share
   const shared = await registry(registerBridgeActions);
   const ctx = context(shared, null, false);
   const names = async (agent) => [...(await buildToolTable(ctx, ctx.network.getAgentSpec(agent), [], null)).toolByName.keys()];
-  assert.deepEqual(await names("dataflow_guide"), ["paper_reader", "graph_architect"]);
+  // Our partners stay on offer: each would ask the caller's visitor on its own card.
+  assert.deepEqual(await names("dataflow_guide"), ["paper_reader", "graph_architect", ...PARTNER_TOOLS]);
   assert.deepEqual(await names("graph_architect"), ARXIV_TOOLS);
   assert.deepEqual(await names("paper_reader"), ARXIV_TOOLS.slice(0, 2));
 

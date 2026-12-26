@@ -26,11 +26,14 @@
     "mock": false,
     "byok_router": "https://api.otari.ai/api/v1"
   },
-  "allowed_peers": [],
+  "allowed_peers": [
+    "https://sketch-desk.vercel.app",
+    "https://replication-desk.pages.dev"
+  ],
   "peer_policy": {
     "mode": "closed",
     "deny_origins": [],
-    "note": "Local agents and page-local actions only. Other sites that run this network get the arXiv reads bridge/bridge-actions.js shares."
+    "note": "Calls only the partner sites in allowed_peers (Sketch Desk, Replication Desk), after the visitor agrees on a consent card, plus page-local actions. Other sites that run this network get the arXiv reads bridge/bridge-actions.js shares."
   },
   "agent_mcp": {
     "protocol": "nsdeploy-agent-mcp/v1",

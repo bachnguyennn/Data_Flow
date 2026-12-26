@@ -200,7 +200,10 @@ test("the front agent names no website tool; sub-agents know the arXiv fallback"
   const strings = net.commondefs.replacement_strings;
   const expand = (text) => text.replace(/\{(\w+)\}/g, (m, k) => (k in strings ? strings[k] : m));
   const agent = (name) => net.tools.find((t) => t.name === name);
-  assert.doesNotMatch(expand(agent("dataflow_guide").instructions), /website_[a-z]/, "the guide's instructions name no website_* tool");
+  // The template's partner_rules name the read action with the partners' links; nothing else does.
+  const guideText = expand(agent("dataflow_guide").instructions.replace("{partner_rules}", ""));
+  assert.doesNotMatch(guideText, /website_[a-z]/, "the guide's instructions name no website_* tool");
+  assert.deepEqual(strings.partner_rules.match(/website_\w+/g), ["website_get_paper_overview"]);
   assert.match(strings.visitor_rules, /Status "cancelled"/);
   for (const name of ["paper_reader", "graph_architect"]) {
     assert.match(agent(name).instructions, /website_read_arxiv_method_pack/);

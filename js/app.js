@@ -48,6 +48,102 @@ function clip(text, max) {
   return `${text.slice(0, cut > max * 0.6 ? cut : max - 1)}…`;
 }
 
+/** Most characters of board.sketch, so a partner request with it fits the 140 a consent card shows. */
+export const SKETCH_LIMIT = 112;
+
+/**
+ * The partner sites in data_flow.hocon's link_labels, with the page the guide links to
+ * when it passes on their answer (the template's partner rules: "give its link from
+ * website_get_paper_overview"). tests/partner.test.mjs keeps the two lists in step.
+ */
+export const LINKED_SITES = [
+  { name: "Sketch Desk", tool: "sketch_desk", page: "https://sketch-desk.vercel.app/", use: "opens the board as an editable whiteboard" },
+  { name: "Replication Desk", tool: "replication_desk", page: "https://replication-desk.pages.dev/", use: "rechecks reported statistics and seed noise" },
+];
+
+/**
+ * The board as one short line of boxes and arrows, such as "Transformer: Corpus > Encoder
+ * x6 > Decoder x6 > Softmax", for asking a whiteboard site to draw it. Starts from the
+ * top-level stages and opens groups while the line stays within `budget` characters.
+ * Only data-path arrows are kept, lifted to the boxes shown.
+ */
+export function sketchOutline(graph, budget = SKETCH_LIMIT) {
+  if (!graph || !graph.nodes.length) return "";
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const kids = new Map();
+  for (const n of graph.nodes) {
+    const p = n.parent || null;
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(n.id);
+  }
+  const name = (id) => {
+    const n = byId.get(id);
+    const label = String(n.label).replace(/[>;:]/g, " ").replace(/\s+/g, " ").trim();
+    return clip(label, 24) + (n.repeat ? ` x${n.repeat}` : "");
+  };
+  const render = (shown) => {
+    const set = new Set(shown);
+    const lift = (id) => {
+      let cur = id;
+      while (cur && !set.has(cur)) cur = byId.get(cur)?.parent || null;
+      return cur;
+    };
+    const out = new Map(shown.map((id) => [id, []]));
+    const indeg = new Map(shown.map((id) => [id, 0]));
+    const seen = new Set();
+    for (const e of graph.edges) {
+      if (e.kind !== "data") continue;
+      const a = lift(e.from);
+      const b = lift(e.to);
+      if (!a || !b || a === b || seen.has(`${a}>${b}`)) continue;
+      seen.add(`${a}>${b}`);
+      out.get(a).push(b);
+      indeg.set(b, indeg.get(b) + 1);
+    }
+    const used = new Set();
+    const mentioned = new Set();
+    const chains = [];
+    const heads = [...shown.filter((id) => indeg.get(id) === 0), ...shown];
+    for (const head of heads) {
+      let cur = head;
+      const chain = [cur];
+      for (;;) {
+        const next = out.get(cur).find((to) => !used.has(`${cur}>${to}`));
+        if (!next) break;
+        used.add(`${cur}>${next}`);
+        chain.push(next);
+        cur = next;
+        if (chain.length > shown.length + 1) break;
+      }
+      if (chain.length > 1) {
+        chains.push(chain);
+        chain.forEach((id) => mentioned.add(id));
+      }
+    }
+    const lone = shown.filter((id) => !mentioned.has(id)).map((id) => [id]);
+    const body = [...chains, ...lone].map((c) => c.map(name).join(" > ")).join("; ");
+    return graph.title ? `${graph.title}: ${body}` : body;
+  };
+  let shown = kids.get(null) || [];
+  let text = render(shown);
+  let opened = true;
+  while (opened) {
+    opened = false;
+    for (const id of shown) {
+      if (!kids.get(id)) continue;
+      const next = shown.flatMap((x) => (x === id ? kids.get(id) : [x]));
+      const t = render(next);
+      if (t.length <= budget) {
+        shown = next;
+        text = t;
+        opened = true;
+        break;
+      }
+    }
+  }
+  return clip(text, budget);
+}
+
 export class DataFlowPage {
   constructor() {
     this.paper = null;
@@ -159,6 +255,7 @@ export class DataFlowPage {
       };
     }
     overview.board = this.boardSummary();
+    overview.linked_sites = LINKED_SITES;
     return overview;
   }
 
@@ -172,6 +269,7 @@ export class DataFlowPage {
       selected: this.selected,
       cited_leaves: this.report.grounded,
       inferred_leaves: this.report.inferred.length,
+      sketch: sketchOutline(this.graph),
       nodes: this.graph.nodes.slice(0, 80).map((n) => ({ id: n.id, label: n.label, kind: n.kind, parent: n.parent || undefined, group: children.get(n.id) ? true : undefined, cited: n.grounded })),
     };
   }

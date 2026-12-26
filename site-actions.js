@@ -30,7 +30,7 @@ class SiteActions {
   static overviewAction() {
     return {
       name: "get_paper_overview",
-      description: "Read the paper the visitor loaded on this page: title, abstract and the list of sections with their section_id, plus what the board shows now (node ids, which are cited). Call it first in each turn that needs the paper or the board, such as a question about a node: the visitor can change both on the page. If paper_loaded is false, ask the visitor to add a paper in the Paper panel or give an arXiv link.",
+      description: "Read the paper the visitor loaded on this page: title, abstract and the list of sections with their section_id, plus what the board shows now (node ids, which are cited, and sketch: the board as one short line of boxes and arrows), and linked_sites: the partner sites' pages. Call it first in each turn that needs the paper or the board, such as a question about a node: the visitor can change both on the page. If paper_loaded is false, ask the visitor to add a paper in the Paper panel or give an arXiv link.",
       effect: "read",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       execute: () => App.page.getOverview(),
