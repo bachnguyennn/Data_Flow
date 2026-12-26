@@ -78,6 +78,285 @@ export function graphInputSchema() {
   };
 }
 
+// ---------------------------------------------------------------------------------------
+// Line DSL: the same graph as render_dataflow's JSON in far fewer output tokens.
+//
+//   title Transformer
+//   model: Transformer [group]
+//    enc: Encoder layer [group] x6 @p7 The encoder is a stack of N = 6 identical layers
+//     attn: Multi-head self-attention [attention] {h=8, d_k=64} | Eight heads. @p9 We use h = 8 parallel attention heads
+//   emb -> attn -> ffn : B x n x 512
+//
+// Nesting: a node is a child of the nearest less-indented node above it (a tab counts as one
+// space), or of ^parentId written after its [kind]. In a chain the shape belongs to the
+// last hop only.
+// ---------------------------------------------------------------------------------------
+
+const DSL_ID = "[A-Za-z][\\w-]{0,39}";
+const ID_RE = new RegExp(`^${DSL_ID}$`);
+const NODE_HEAD = new RegExp(`^(${DSL_ID})\\s*:\\s*(.*)$`);
+const EDGE_HEAD = new RegExp(`^${DSL_ID}\\s*(?:->|~>|=>|\\?>)`);
+const EDGE_OPS = { "->": "data", "~>": "residual", "=>": "gradient", "?>": "condition" };
+const OP_OF_KIND = { data: "->", residual: "~>", gradient: "=>", condition: "?>" };
+const KIND_TOKEN = /\[([A-Za-z][\w-]*)\]/g;
+const CITE = /(^|\s)@(p\d+|\?)(?![\w])/;
+const LINE_HINT = 'expected "id: Label [kind] ..." or "a -> b : shape"';
+
+/** A compact plain-text grammar with an example, to paste into agent instructions. */
+export const DSL_GUIDE = `One line per node or edge.
+title <model name>
+id: Label [kind] xN {params} | detail @pN anchor
+Only "id: Label [kind]" is required. Indent one space to nest inside the group above (or ^parentId after [kind]). xN: stacked N times. {params}: stated hyperparameters. | detail: one sentence. @pN: passage_id, then 5-12 exact words from it.
+Edges: a -> b : shape (data), ~> residual, => gradient, ?> condition. a -> b -> c : shape puts shape on the last hop.
+kinds: ${Object.keys(KINDS).join(" ")}
+Example:
+title Transformer
+model: Transformer [group]
+ enc: Encoder layer [group] x6 @p7 The encoder is a stack of N = 6 identical layers
+  attn: Multi-head self-attention [attention] {h=8, d_k=64} @p9 We use h = 8 parallel attention heads
+  ffn: Feed-forward [mlp] {d_ff=2048}
+attn -> ffn : B x n x 512`;
+
+/** The input schema for drawing from DSL text: one string, the graph. */
+export function dslInputSchema() {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["graph"],
+    properties: {
+      graph: {
+        type: "string",
+        minLength: 8,
+        maxLength: 12000,
+        description:
+          "The graph, one line per node or edge. Optional first line: title <name>. Node: id: Label [kind] xN {params} | detail @pN anchor; only id: Label [kind] is required. Indent one space under a group to nest (or ^parentId after [kind]). xN: stacked N times. @pN: passage_id, then 5+ words copied exactly from it. Edge: a -> b : shape; ~> residual, => gradient, ?> condition; a -> b -> c chains, shape on the last hop. kinds: " +
+          Object.keys(KINDS).join(" "),
+      },
+    },
+  };
+}
+
+function unquote(text) {
+  const t = text.trim();
+  const m = /^(["“'])(.*)(["”'])$/s.exec(t);
+  return m && (m[1] === m[3] || (m[1] === "“" && m[3] === "”")) ? m[2].trim() : t;
+}
+
+/** Read what follows a node's [kind]: ^parent, xN, {params} in any order, then | detail. */
+function parseNodeTail(tail) {
+  const out = {};
+  let s = tail.trim();
+  while (s) {
+    if (s[0] === "|") {
+      out.detail = s.slice(1).trim();
+      break;
+    }
+    let m;
+    if (!out.parent && (m = new RegExp(`^\\^(${DSL_ID})`).exec(s))) out.parent = m[1];
+    else if (!out.repeat && (m = /^[x×*](\d{1,4})(?![\w])/.exec(s))) out.repeat = Number(m[1]);
+    else if (out.params === undefined && (m = /^\{([^}]*)\}/.exec(s))) out.params = m[1].trim();
+    else return null;
+    s = s.slice(m[0].length).trim();
+  }
+  return out;
+}
+
+/**
+ * Read one node line (without its indentation).
+ *
+ * :return: {node, explicitParent, error} — node is null when the line cannot be a node.
+ */
+function parseNodeLine(body) {
+  const head = NODE_HEAD.exec(body);
+  const id = head[1];
+  let rest = head[2];
+  const node = { id };
+  let quote = "";
+  let passageId = "";
+  const cite = CITE.exec(rest);
+  if (cite) {
+    passageId = cite[2] === "?" ? "" : cite[2];
+    quote = unquote(rest.slice(cite.index + cite[0].length));
+    rest = rest.slice(0, cite.index);
+  }
+  let chosen = null;
+  let last = null;
+  for (const m of rest.matchAll(KIND_TOKEN)) {
+    last = m;
+    const tail = parseNodeTail(rest.slice(m.index + m[0].length));
+    if (tail) {
+      chosen = { m, tail };
+      break;
+    }
+  }
+  let error = "";
+  if (!chosen && !last) return { node: null, error: `node "${id}" has no [kind]; ${LINE_HINT}` };
+  if (!chosen) {
+    const after = rest.slice(last.index + last[0].length).trim();
+    chosen = { m: last, tail: { detail: after.replace(/^\|\s*/, "") } };
+    error = `could not read "${after.slice(0, 40)}" after [${last[1]}]; expected ^parent, xN, {params} or | detail`;
+  }
+  const label = rest.slice(0, chosen.m.index).trim();
+  node.label = label || id;
+  node.kind = chosen.m[1].toLowerCase();
+  const t = chosen.tail;
+  if (t.repeat) node.repeat = t.repeat;
+  if (t.params) node.params = t.params;
+  if (t.detail) node.detail = t.detail;
+  if (quote) node.quote = quote;
+  if (passageId) node.passage_id = passageId;
+  return { node, explicitParent: t.parent || "", error };
+}
+
+/**
+ * Parse the line DSL into render_dataflow's JSON shape. Draws what it can: bad lines,
+ * edges to unknown nodes and broken parents are dropped and reported, never fatal.
+ *
+ * :param text: DSL text, optionally inside a ``` code fence.
+ * :return: {ok, graph: {title, nodes, edges}, errors: [{line, text, message}]}
+ */
+export function parseDsl(text) {
+  const graph = { title: "", nodes: [], edges: [] };
+  const errors = [];
+  const fail = (line, raw, message) => errors.push({ line, text: raw.trim().slice(0, 120), message: `line ${line}: ${message}` });
+  const firstLine = new Map();
+  const parents = new Map();
+  const edges = [];
+  const stack = [];
+  String(text || "").replace(/\r\n?/g, "\n").split("\n").forEach((raw, i) => {
+    const ln = i + 1;
+    const body = raw.trim();
+    if (!body || body.startsWith("#") || body.startsWith("%%") || body.startsWith("//") || body.startsWith("```")) return;
+    if (/^title(?:\s+|\s*:\s*)\S/i.test(body) && !(/^title\s*:/i.test(body) && /\[[A-Za-z][\w-]*\]/.test(body))) {
+      if (graph.title) fail(ln, raw, "the title is already set; give one title line");
+      else graph.title = unquote(body.replace(/^title\s*:?\s*/i, "")).slice(0, LIMITS.title);
+      return;
+    }
+    if (EDGE_HEAD.test(body)) {
+      const colon = body.indexOf(":");
+      const chain = colon >= 0 ? body.slice(0, colon) : body;
+      const shape = colon >= 0 ? unquote(body.slice(colon + 1)) : "";
+      const parts = chain.split(/\s*(->|~>|=>|\?>)\s*/).map((s) => s.trim());
+      const bad = parts.filter((p, k) => k % 2 === 0 && !ID_RE.test(p));
+      if (bad.length || parts.length < 3) {
+        fail(ln, raw, `edge has "${bad[0] ?? ""}" where a node id belongs; expected "a -> b : shape"`);
+        return;
+      }
+      for (let k = 0; k + 2 < parts.length; k += 2) {
+        const e = { from: parts[k], to: parts[k + 2], kind: EDGE_OPS[parts[k + 1]] };
+        if (shape && k + 3 === parts.length) e.shape = shape;
+        edges.push({ e, ln, raw });
+      }
+      return;
+    }
+    if (!NODE_HEAD.test(body)) {
+      fail(ln, raw, LINE_HINT);
+      return;
+    }
+    const { node, explicitParent, error } = parseNodeLine(body);
+    if (error) fail(ln, raw, error);
+    if (!node) return;
+    if (firstLine.has(node.id)) {
+      fail(ln, raw, `duplicate id "${node.id}" (first on line ${firstLine.get(node.id)}); line skipped`);
+      return;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const indentParent = stack.length ? stack[stack.length - 1].id : "";
+    stack.push({ indent, id: node.id });
+    firstLine.set(node.id, ln);
+    parents.set(node.id, { explicitParent, indentParent, ln, raw });
+    graph.nodes.push(node);
+  });
+  // Parents: an explicit ^parent must name a node; then no loops.
+  for (const n of graph.nodes) {
+    const p = parents.get(n.id);
+    let parent = p.indentParent;
+    if (p.explicitParent) {
+      if (firstLine.has(p.explicitParent) && p.explicitParent !== n.id) parent = p.explicitParent;
+      else fail(p.ln, p.raw, `^${p.explicitParent} is not a node id${parent ? `; nested under "${parent}" by indentation instead` : ""}`);
+    }
+    if (parent) n.parent = parent;
+  }
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  for (const n of graph.nodes) {
+    const seen = new Set([n.id]);
+    for (let p = n.parent; p; p = byId.get(p).parent) {
+      if (seen.has(p)) {
+        const at = parents.get(n.id);
+        fail(at.ln, at.raw, `the parents of "${n.id}" form a loop; "${n.id}" moved to the top level`);
+        delete n.parent;
+        break;
+      }
+      seen.add(p);
+    }
+  }
+  // Reorder keys so nodes read like the JSON form.
+  graph.nodes = graph.nodes.map((n) => {
+    const out = { id: n.id, label: n.label, kind: n.kind };
+    for (const k of ["parent", "repeat", "params", "detail", "quote", "passage_id"]) if (n[k] !== undefined) out[k] = n[k];
+    return out;
+  });
+  for (const { e, ln, raw } of edges) {
+    const missing = [e.from, e.to].find((id) => !firstLine.has(id));
+    if (missing) fail(ln, raw, `edge ${e.from} -> ${e.to} names "${missing}", which is not a node`);
+    else graph.edges.push(e);
+  }
+  errors.sort((a, b) => a.line - b.line);
+  return { ok: graph.nodes.length > 0, graph, errors };
+}
+
+function dslText(text) {
+  return String(text).replace(/\s+/g, " ").replace(/@(?=p\d|\?)/g, "@ ").trim();
+}
+
+/**
+ * Write a graph (render_dataflow JSON or a normalized graph) as DSL text that parseDsl
+ * reads back to the same graph. Keeps node order; nests by indentation where it can.
+ */
+export function toDsl(graph) {
+  const lines = [];
+  if (graph.title) lines.push(`title ${dslText(graph.title)}`);
+  const stack = [];
+  for (const n of graph.nodes) {
+    const parent = n.parent || "";
+    let explicit = false;
+    if (!parent) stack.length = 0;
+    else {
+      const at = stack.lastIndexOf(parent);
+      if (at >= 0) stack.length = at + 1;
+      else {
+        stack.length = 0;
+        explicit = true;
+      }
+    }
+    let line = `${" ".repeat(stack.length)}${n.id}: ${dslText(n.label || n.id)} [${n.kind || "other"}]`;
+    if (explicit) line += ` ^${parent}`;
+    if (n.repeat > 1) line += ` x${n.repeat}`;
+    if (n.params) line += ` {${dslText(n.params).replace(/[{}]/g, "")}}`;
+    if (n.detail) line += ` | ${dslText(n.detail)}`;
+    const quote = n.anchor || n.quote;
+    const pid = n.passage_id || n.passageId;
+    if (quote) line += ` @${pid || "?"} ${dslText(quote)}`;
+    else if (pid) line += ` @${pid}`;
+    lines.push(line);
+    stack.push(n.id);
+  }
+  const edges = graph.edges || [];
+  for (let i = 0; i < edges.length; i += 1) {
+    let cur = edges[i];
+    let line = `${cur.from} ${OP_OF_KIND[cur.kind] || "->"} ${cur.to}`;
+    while (!cur.shape && edges[i + 1] && edges[i + 1].from === cur.to) {
+      cur = edges[i + 1];
+      i += 1;
+      line += ` ${OP_OF_KIND[cur.kind] || "->"} ${cur.to}`;
+    }
+    if (cur.shape) line += ` : ${dslText(cur.shape)}`;
+    lines.push(line);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function categoryOf(kind) {
   return KINDS[kind] || "other";
 }
@@ -85,8 +364,11 @@ export function categoryOf(kind) {
 /**
  * Check a graph from the agent and attach grounding. Refuses only what cannot be drawn.
  * A node whose quote is missing or not found in the paper is kept but marked inferred.
+ * A found quote is checked against its cited passage_id first; the node keeps the agent's
+ * words in anchor and gets the whole source sentence as quote. report.citation_mismatch
+ * lists nodes whose words were found in another passage than the one cited.
  *
- * :param graph: The render_dataflow arguments.
+ * :param graph: The render_dataflow arguments (or parseDsl's graph).
  * :param paper: The loaded Paper, or null.
  * :return: {ok: true, graph, report} or {ok: false, reason}
  */
@@ -110,6 +392,7 @@ export function normalizeGraph(graph, paper) {
       params: raw.params ? String(raw.params).trim() : "",
       detail: raw.detail ? String(raw.detail).trim() : "",
       quote: raw.quote ? String(raw.quote).trim() : "",
+      anchor: raw.quote ? String(raw.quote).trim() : "",
       passageId: raw.passage_id ? String(raw.passage_id).trim() : "",
     });
   }
@@ -143,14 +426,18 @@ export function normalizeGraph(graph, paper) {
     edgeKeys.add(key);
     edges.push({ id: `e${edges.length + 1}`, from, to, shape: raw.shape ? String(raw.shape).trim() : "", kind: EDGE_KINDS.includes(raw.kind) ? raw.kind : "data" });
   }
-  // Grounding: a node counts as cited only when its quote is really in the paper.
+  // Grounding: a node counts as cited only when its quote is really in the paper. The
+  // agent's words stay in anchor; quote becomes the whole sentence they come from.
   const downgraded = [];
+  const mismatched = [];
   for (const n of nodes) {
     n.grounded = false;
     if (n.quote && paper) {
-      const hit = paper.verifyQuote(n.quote);
+      const hit = paper.verifyQuote(n.quote, n.passageId || undefined);
       if (hit.found) {
         n.grounded = true;
+        if (hit.sentence) n.quote = hit.sentence;
+        if (hit.mismatch) mismatched.push(n.id);
         n.passageId = hit.passageId || n.passageId;
         n.page = hit.page || null;
         n.section = hit.sectionId ? paper.sectionLabel(hit.sectionId) : "";
@@ -174,6 +461,7 @@ export function normalizeGraph(graph, paper) {
     grounded: leaves.filter((n) => n.grounded).length,
     inferred: leaves.filter((n) => !n.grounded).map((n) => n.id),
     quotes_not_found: downgraded,
+    citation_mismatch: mismatched,
     max_depth: maxDepth(out),
   };
   return { ok: true, graph: out, report };

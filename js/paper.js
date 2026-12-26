@@ -22,6 +22,89 @@ export function normalizeForMatch(text) {
     .toLowerCase();
 }
 
+const CHAR_MAP = {
+  "\uFB00": "ff", "\uFB01": "fi", "\uFB02": "fl", "\uFB03": "ffi", "\uFB04": "ffl",
+  "\u2018": "'", "\u2019": "'", "\u201B": "'", "\u2032": "'", "\u201C": '"', "\u201D": '"', "\u2033": '"',
+};
+
+/**
+ * normalizeForMatch for one-line text (such as a passage), keeping for each character
+ * of the result the index of the character it came from, so a match maps back to raw text.
+ *
+ * :return: {norm, map}
+ */
+export function normalizeWithMap(text) {
+  const raw = String(text || "");
+  let norm = "";
+  const map = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i];
+    if (/\s/.test(c)) {
+      if (norm && !norm.endsWith(" ")) {
+        norm += " ";
+        map.push(i);
+      }
+      continue;
+    }
+    const out = (CHAR_MAP[c] ?? (/[\u2010-\u2015\u2212]/.test(c) ? "-" : c)).toLowerCase();
+    norm += out;
+    for (let k = 0; k < out.length; k += 1) map.push(i);
+  }
+  if (norm.endsWith(" ")) {
+    norm = norm.slice(0, -1);
+    map.pop();
+  }
+  return { norm, map };
+}
+
+const ABBREV = /(?:^|[\s(])(?:e\.g|i\.e|al|fig|figs|eq|eqs|sec|no|vs|cf|approx|resp|ref|refs)$/i;
+
+/** If a sentence ends at text[k] (. ! ?), the index just past it and any closing marks; else -1. */
+function sentenceEnd(text, k) {
+  if (!/[.!?]/.test(text[k])) return -1;
+  let j = k + 1;
+  while (j < text.length && /["'”’)\]]/.test(text[j])) j += 1;
+  if (j < text.length && !/\s/.test(text[j])) return -1;
+  let next = j;
+  while (next < text.length && /\s/.test(text[next])) next += 1;
+  if (next < text.length && /[a-z]/.test(text[next])) return -1;
+  if (text[k] === "." && ABBREV.test(text.slice(Math.max(0, k - 8), k))) return -1;
+  return j;
+}
+
+/**
+ * The whole sentence (or sentences) around text[start, end), as an exact substring of text,
+ * trimmed to a window around the match when longer than max characters.
+ */
+export function sentenceAround(text, start, end, max = 400) {
+  let s = 0;
+  for (let k = start - 1; k >= 0; k -= 1) {
+    const j = sentenceEnd(text, k);
+    if (j >= 0 && j <= start) {
+      s = j;
+      break;
+    }
+  }
+  while (s < start && /\s/.test(text[s])) s += 1;
+  let e = text.length;
+  for (let k = Math.max(start, end - 1); k < text.length; k += 1) {
+    const j = sentenceEnd(text, k);
+    if (j >= 0) {
+      e = j;
+      break;
+    }
+  }
+  if (e - s > max) {
+    const room = max - (end - start);
+    if (room <= 0) return text.slice(start, end);
+    s = Math.max(s, start - Math.floor(room / 2));
+    e = Math.min(e, s + max);
+    while (s < start && s > 0 && !/\s/.test(text[s - 1])) s += 1;
+    while (e > end && e < text.length && !/\s/.test(text[e])) e -= 1;
+  }
+  return text.slice(s, e).trim();
+}
+
 /** Split text into lowercase search tokens without stop words. */
 export function tokenize(text) {
   return normalizeForMatch(text).split(/[^a-z0-9_]+/).filter((t) => t.length > 1 && !STOP.has(t));
@@ -199,27 +282,95 @@ export class Paper {
 
   /**
    * Check that a quote really occurs in the paper. Exact match after normalisation, or,
-   * for longer quotes, at least 85% of their word 4-grams found in one passage.
+   * for longer quotes, at least 85% of their word 4-grams found in one passage. A short
+   * anchor counts when it has at least 5 words or 24 characters and matches exactly.
    *
-   * :return: {found, passageId, page, sectionId}
+   * :param quote: The quote or anchor words the agent cited.
+   * :param passageId: Optional passage the agent cited. When it holds the quote, that
+   *   passage is returned; when the quote is found elsewhere, mismatch is true.
+   * :return: {found, passageId, page, sectionId, sentence, mismatch}. sentence is the
+   *   whole sentence holding the quote, an exact substring of the passage's text.
    */
-  verifyQuote(quote) {
+  verifyQuote(quote, passageId) {
     const q = normalizeForMatch(quote).replace(/^["'\s.…]+|["'\s.…]+$/g, "");
-    if (q.length < 12) return { found: false };
+    const words = q.split(" ").filter(Boolean);
+    if (q.length < 12 || (words.length < 5 && q.length < 24)) return { found: false };
+    const cited = passageId ? this.passage(String(passageId).trim()) : null;
     // Quotes may use an ellipsis between two exact parts.
     const parts = q.split(/\s*(?:\.\.\.|…)\s*/).filter((s) => s.length >= 8);
-    const exact = parts.length > 0 && parts.every((part) => this._normFull.includes(part));
-    if (exact) return { found: true, ...this._locate(parts[0]) };
-    const words = q.split(" ");
+    if (parts.length) {
+      const span = cited && this._spanIn(cited, parts);
+      if (span) return this._hit(cited, span, passageId);
+      if (parts.every((part) => this._normFull.includes(part))) {
+        const loc = this._locate(parts[0]);
+        const p = loc.passageId ? this.passage(loc.passageId) : null;
+        const where = p && (this._spanIn(p, parts) || this._spanIn(p, [parts[0]]) || this._spanIn(p, [parts[0].slice(0, 60)]) || this._spanIn(p, [parts[0].slice(0, 24)]));
+        if (where) return this._hit(p, where, passageId);
+        return { found: true, ...loc, sentence: "", mismatch: !!passageId && loc.passageId !== passageId };
+      }
+    }
     if (words.length < 8) return { found: false };
     const grams = [];
     for (let i = 0; i + 4 <= words.length; i += 1) grams.push(words.slice(i, i + 4).join(" "));
-    for (const p of this.passages) {
-      const norm = normalizeForMatch(p.text);
-      const hits = grams.filter((g) => norm.includes(g)).length;
-      if (hits / grams.length >= 0.85) return { found: true, passageId: p.id, page: p.page, sectionId: p.sectionId };
+    const order = cited ? [cited, ...this.passages.filter((p) => p !== cited)] : this.passages;
+    for (const p of order) {
+      const { norm } = this._normOf(p);
+      const at = grams.map((g) => norm.indexOf(g));
+      if (at.filter((i) => i >= 0).length / grams.length < 0.85) continue;
+      let start = Infinity;
+      let end = -1;
+      at.forEach((i, k) => {
+        if (i < 0) return;
+        start = Math.min(start, i);
+        end = Math.max(end, i + grams[k].length);
+      });
+      return this._hit(p, this._rawSpan(p, start, end), passageId);
     }
     return { found: false };
+  }
+
+  /** The passage's normalised text with, for each of its characters, the index in p.text. */
+  _normOf(p) {
+    if (!this._normCache) this._normCache = new Map();
+    let entry = this._normCache.get(p.id);
+    if (!entry) {
+      entry = normalizeWithMap(p.text);
+      this._normCache.set(p.id, entry);
+    }
+    return entry;
+  }
+
+  /** Where the parts occur in order in p, as raw [start, end) offsets, or null. */
+  _spanIn(p, parts) {
+    const { norm } = this._normOf(p);
+    let from = 0;
+    let start = -1;
+    let end = -1;
+    for (const part of parts) {
+      if (!part) return null;
+      const i = norm.indexOf(part, from);
+      if (i < 0) return null;
+      if (start < 0) start = i;
+      end = i + part.length;
+      from = end;
+    }
+    return this._rawSpan(p, start, end);
+  }
+
+  _rawSpan(p, normStart, normEnd) {
+    const { map } = this._normOf(p);
+    return { start: map[normStart], end: map[Math.max(normStart, normEnd - 1)] + 1 };
+  }
+
+  _hit(p, span, citedId) {
+    return {
+      found: true,
+      passageId: p.id,
+      page: p.page,
+      sectionId: p.sectionId,
+      sentence: sentenceAround(p.text, span.start, span.end),
+      mismatch: !!citedId && String(citedId).trim() !== p.id,
+    };
   }
 
   _locate(part) {
