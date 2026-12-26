@@ -13,6 +13,7 @@ test("sample graph round-trips: JSON -> DSL -> parseDsl -> normalizeGraph equals
   const text = toDsl(json);
   const parsed = parseDsl(text);
   assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.warnings, [], "the strict grammar needs no repairs");
   assert.equal(parsed.ok, true);
   assert.deepEqual(normalizeGraph(parsed.graph, paper), normalizeGraph(json, paper));
   // toDsl -> parseDsl gives back the input itself (edge kind made explicit).
@@ -109,6 +110,14 @@ test("errors carry line numbers and never stop the rest from drawing", () => {
   const empty = parseDsl("nothing here\n");
   assert.equal(empty.ok, false);
   assert.equal(empty.errors.length, 1);
+});
+
+test("normalizeGraph reads passage ids written as 9, P9 or @p9", () => {
+  const g = { title: "T", nodes: [{ id: "a", label: "A", kind: "attention", quote: "We use h = 8 parallel attention heads", passage_id: "9" }, { id: "b", label: "B", kind: "mlp", passage_id: "@P10" }], edges: [] };
+  const r = normalizeGraph(g, paper);
+  assert.equal(r.graph.nodes[0].passageId, "p9");
+  assert.deepEqual(r.report.citation_mismatch, []);
+  assert.equal(r.graph.nodes[1].passageId, "p10");
 });
 
 test("a ^parent loop is broken and reported", () => {

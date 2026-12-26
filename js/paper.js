@@ -57,6 +57,120 @@ export function normalizeWithMap(text) {
   return { norm, map };
 }
 
+// ---------------------------------------------------------------------------------------
+// Forgiving, still exact, quote matching. Text is "squeezed" to its letters and digits
+// (plus the few marks that change meaning: = + < > / % and a decimal point or minus sign
+// on a number), so case, punctuation, quote marks, spacing, hyphenation ("trans- former")
+// and LaTeX markup ($d_{model}$) do not matter, but every letter and digit of the anchor
+// must be in the passage, in order, starting and ending on word boundaries.
+// ---------------------------------------------------------------------------------------
+
+const GREEK = {
+  α: "alpha", β: "beta", γ: "gamma", δ: "delta", ε: "epsilon", ϵ: "epsilon", ζ: "zeta", η: "eta", θ: "theta", ϑ: "theta",
+  ι: "iota", κ: "kappa", λ: "lambda", μ: "mu", ν: "nu", ξ: "xi", π: "pi", ρ: "rho", σ: "sigma", ς: "sigma", τ: "tau",
+  υ: "upsilon", φ: "phi", ϕ: "phi", χ: "chi", ψ: "psi", ω: "omega",
+};
+const ALNUM = /[\p{L}\p{N}]/u;
+const DIGIT = /[0-9]/;
+const KEEP_MARK = /[=+<>≤≥≠%/]/;
+const LATEX_SYMBOL = { times: "x", leq: "≤", le: "≤", geq: "≥", ge: "≥", neq: "≠", ne: "≠" };
+
+/**
+ * Squeeze text to its letters, digits and meaningful marks, lowercased, keeping for each
+ * character of the result the index of the raw character it came from.
+ *
+ * :return: {s, map}
+ */
+export function squeezeWithMap(text) {
+  const raw = String(text || "");
+  let s = "";
+  const map = [];
+  let prev = "";
+  let prev2 = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i];
+    if (/\s/.test(c)) continue;
+    let out = "";
+    // LaTeX: \alpha -> alpha, \times -> x, \leq -> ≤; other commands (\mathrm, \text) vanish.
+    const cmd = c === "\\" ? /^[a-zA-Z]+/.exec(raw.slice(i + 1)) : null;
+    if (cmd) {
+      const name = cmd[0];
+      const lname = name.toLowerCase();
+      out = Object.values(GREEK).includes(lname) ? lname : LATEX_SYMBOL[name] || "";
+      for (const ch of out) {
+        s += ch;
+        map.push(i);
+      }
+      i += name.length;
+      continue;
+    }
+    for (const d of c.normalize("NFKD")) {
+      const lc = d.toLowerCase();
+      if (GREEK[lc]) out += GREEK[lc];
+      else if (d === "×") out += "x";
+      else if (ALNUM.test(d)) out += lc;
+      else if (d === "." && DIGIT.test(raw[i - 1] || "") && DIGIT.test(raw[i + 1] || "")) out += ".";
+      else if (KEEP_MARK.test(d)) out += d;
+      else if (/[-\u2010-\u2015\u2212]/.test(d) && DIGIT.test(raw[i + 1] || "") && (!ALNUM.test(prev) || (/[eE]/.test(prev) && DIGIT.test(prev2)))) out += "-";
+    }
+    for (const ch of out) {
+      s += ch;
+      map.push(i);
+    }
+    prev2 = prev;
+    prev = c;
+  }
+  return { s, map };
+}
+
+/** Split an anchor at ellipses ("a … b", "a ... b", "a [...] b") into parts, squeezed. */
+function anchorParts(quote) {
+  const text = normalizeForMatch(quote).replace(/\[\s*(?:\.{2,}|…)\s*\]/g, " … ").replace(/\.\s\.\s\./g, " … ");
+  return text.split(/\s*(?:\.{3,}|…)\s*/).map((t) => ({ text: t, sq: squeezeWithMap(t).s })).filter((p) => p.sq.length > 0);
+}
+
+/** Find parts in order in a squeezed text, each on word boundaries; [start, end) in squeezed text, or null. */
+function findParts(sq, raw, parts, from = 0, maxSpan = Infinity) {
+  const { s, map } = sq;
+  const bounded = (start, end) => {
+    if (start > 0 && map[start - 1] === map[start]) return false;
+    if (end < s.length && map[end] === map[end - 1]) return false;
+    const before = raw[map[start] - 1] || "";
+    const after = raw[map[end - 1] + 1] || "";
+    const first = s[start];
+    const last = s[end - 1];
+    if ((ALNUM.test(first) && ALNUM.test(before)) || (ALNUM.test(last) && ALNUM.test(after))) return false;
+    // The second half of a word broken at a line end: "trans- former" does not hold "former ...".
+    const head = raw.slice(Math.max(0, map[start] - 4), map[start]);
+    if (/[a-z]$/.test(first) && /\p{L}[-\u2010\u2011]\s+$/u.test(head)) return false;
+    const tail = raw.slice(map[end - 1] + 1, map[end - 1] + 4);
+    return !(/[a-z]$/.test(last) && /^[-\u2010\u2011]\s+\p{Ll}/u.test(tail));
+  };
+  for (let begin = s.indexOf(parts[0], from); begin >= 0; begin = s.indexOf(parts[0], begin + 1)) {
+    if (!bounded(begin, begin + parts[0].length)) continue;
+    let end = begin + parts[0].length;
+    let ok = true;
+    for (const part of parts.slice(1)) {
+      let at = s.indexOf(part, end);
+      while (at >= 0 && !bounded(at, at + part.length)) at = s.indexOf(part, at + 1);
+      if (at < 0) {
+        ok = false;
+        break;
+      }
+      end = at + part.length;
+    }
+    if (!ok) return null;
+    if (end - begin <= maxSpan) return { start: begin, end };
+  }
+  return null;
+}
+
+/** "P9", "9", "@p9", " p9 " -> "p9". */
+function passageKey(id) {
+  const m = /^\s*@?\s*p?\s*(\d{1,5})\s*$/i.exec(String(id ?? ""));
+  return m ? `p${Number(m[1])}` : String(id ?? "").trim();
+}
+
 const ABBREV = /(?:^|[\s(])(?:e\.g|i\.e|al|fig|figs|eq|eqs|sec|no|vs|cf|approx|resp|ref|refs)$/i;
 
 /** If a sentence ends at text[k] (. ! ?), the index just past it and any closing marks; else -1. */
@@ -146,7 +260,6 @@ export class Paper {
     this.sections = [];
     this.passages = [];
     this._build();
-    this._normFull = normalizeForMatch(this.text.replace(/\f/g, " "));
     this._index();
   }
 
@@ -281,107 +394,164 @@ export class Paper {
   }
 
   /**
-   * Check that a quote really occurs in the paper. Exact match after normalisation, or,
-   * for longer quotes, at least 85% of their word 4-grams found in one passage. A short
-   * anchor counts when it has at least 5 words or 24 characters and matches exactly.
+   * Check that a quote really occurs in the paper. Every letter and digit of the anchor
+   * must be in one passage, in order, starting and ending on word boundaries; case,
+   * punctuation, quote marks, spacing, hyphenation ("trans- former") and LaTeX markup
+   * ($d_{model}$, \beta_1) are ignored, numbers and = + < > / % are not. "a … b" needs both
+   * parts, in that order, in one passage. An anchor counts when it has at least 5 words or
+   * 20 letters and digits. A long quote (8+ words) may instead match 85% of its word
+   * 4-grams in order in one passage, with every number in it present.
    *
    * :param quote: The quote or anchor words the agent cited.
-   * :param passageId: Optional passage the agent cited. When it holds the quote, that
-   *   passage is returned; when the quote is found elsewhere, mismatch is true.
+   * :param passageId: Optional passage the agent cited ("p9"; "P9", "9" and "@p9" also
+   *   read). When it holds the quote, that passage is returned; when the quote is found
+   *   elsewhere, mismatch is true.
    * :return: {found, passageId, page, sectionId, sentence, mismatch}. sentence is the
    *   whole sentence holding the quote, an exact substring of the passage's text.
    */
   verifyQuote(quote, passageId) {
-    const q = normalizeForMatch(quote).replace(/^["'\s.…]+|["'\s.…]+$/g, "");
-    const words = q.split(" ").filter(Boolean);
-    if (q.length < 12 || (words.length < 5 && q.length < 24)) return { found: false };
-    const cited = passageId ? this.passage(String(passageId).trim()) : null;
-    // Quotes may use an ellipsis between two exact parts.
-    const parts = q.split(/\s*(?:\.\.\.|…)\s*/).filter((s) => s.length >= 8);
-    if (parts.length) {
-      const span = cited && this._spanIn(cited, parts);
-      if (span) return this._hit(cited, span, passageId);
-      if (parts.every((part) => this._normFull.includes(part))) {
-        const loc = this._locate(parts[0]);
-        const p = loc.passageId ? this.passage(loc.passageId) : null;
-        const where = p && (this._spanIn(p, parts) || this._spanIn(p, [parts[0]]) || this._spanIn(p, [parts[0].slice(0, 60)]) || this._spanIn(p, [parts[0].slice(0, 24)]));
-        if (where) return this._hit(p, where, passageId);
-        return { found: true, ...loc, sentence: "", mismatch: !!passageId && loc.passageId !== passageId };
+    const parts = anchorParts(quote).map((p) => p.sq);
+    const words = normalizeForMatch(quote).split(/\s+/).filter((w) => ALNUM.test(w));
+    const letters = parts.reduce((n, p) => n + p.length, 0);
+    if (letters < 10 || (words.length < 5 && letters < 20)) return { found: false };
+    const citedKey = passageId ? passageKey(passageId) : "";
+    const cited = citedKey ? this.passage(citedKey) : null;
+    if (cited) {
+      const at = this._findIn(cited, parts);
+      if (at) return this._hit(cited, at, citedKey);
+    }
+    if (parts.length > 1) {
+      for (const p of this.passages) {
+        const at = p !== cited && this._findIn(p, parts);
+        if (at) return this._hit(p, at, citedKey);
+      }
+    } else {
+      // All passages in order, joined, so an anchor may run on into the next passage.
+      const J = this._joined();
+      const at = findParts(J.sq, J.raw, parts);
+      if (at) {
+        const rawStart = J.sq.map[at.start];
+        const k = J.starts.findLastIndex((s) => s <= rawStart);
+        const p = this.passages[k];
+        const rawEnd = Math.min(J.sq.map[at.end - 1] + 1, J.starts[k] + p.text.length);
+        return this._hit(p, { start: rawStart - J.starts[k], end: rawEnd - J.starts[k] }, citedKey);
       }
     }
+    // Elsewhere in the text: a heading or a line too short to be a passage.
+    if (!this._sqText) this._sqText = squeezeWithMap(this.text);
+    if (parts.length === 1 && findParts(this._sqText, this.text, parts)) {
+      const J = this._joined();
+      const longest = [...parts].sort((a, b) => b.length - a.length)[0];
+      const probe = J.sq.s.indexOf(longest.slice(0, 24));
+      const k = probe >= 0 ? J.starts.findLastIndex((s) => s <= J.sq.map[probe]) : -1;
+      const p = k >= 0 ? this.passages[k] : null;
+      const loc = p ? { passageId: p.id, page: p.page, sectionId: p.sectionId } : {};
+      return { found: true, ...loc, sentence: "", mismatch: !!citedKey && loc.passageId !== citedKey };
+    }
     if (words.length < 8) return { found: false };
+    return this._fuzzy(quote, cited, citedKey);
+  }
+
+  /** Word 4-gram match for long, lightly wrong quotes: in order, compact, numbers intact. */
+  _fuzzy(quote, cited, citedKey) {
+    const qt = normalizeForMatch(quote).replace(/…|\.{3,}/g, " ").split(/\s+/).map((w) => squeezeWithMap(w).s).filter(Boolean);
+    if (qt.length < 8) return { found: false };
     const grams = [];
-    for (let i = 0; i + 4 <= words.length; i += 1) grams.push(words.slice(i, i + 4).join(" "));
+    for (let i = 0; i + 4 <= qt.length; i += 1) grams.push(qt.slice(i, i + 4).join(" "));
+    const numbers = qt.filter((t) => /\d/.test(t));
     const order = cited ? [cited, ...this.passages.filter((p) => p !== cited)] : this.passages;
     for (const p of order) {
-      const { norm } = this._normOf(p);
-      const at = grams.map((g) => norm.indexOf(g));
-      if (at.filter((i) => i >= 0).length / grams.length < 0.85) continue;
-      let start = Infinity;
-      let end = -1;
-      at.forEach((i, k) => {
-        if (i < 0) return;
-        start = Math.min(start, i);
-        end = Math.max(end, i + grams[k].length);
-      });
-      return this._hit(p, this._rawSpan(p, start, end), passageId);
+      const T = this._tokensOf(p);
+      // Try aligning from each place one of the first grams occurs.
+      const starts = [];
+      for (let k = 0; k < grams.length && starts.length < 8; k += 1) for (const j of T.index.get(grams[k]) || []) starts.push(Math.max(0, j - k));
+      for (const s0 of [...new Set(starts)]) {
+        let last = s0;
+        let found = 0;
+        let first = -1;
+        let end = -1;
+        for (const g of grams) {
+          const j = (T.index.get(g) || []).find((x) => x >= last && x <= last + 6);
+          if (j === undefined) continue;
+          found += 1;
+          if (first < 0) first = j;
+          end = j + 4;
+          last = j + 1;
+        }
+        if (found / grams.length < 0.85 || end - first > qt.length * 1.5 + 4) continue;
+        const span = new Set(T.keys.slice(first, end));
+        if (!numbers.every((n) => span.has(n))) continue;
+        return this._hit(p, { start: T.starts[first], end: T.ends[end - 1] }, citedKey);
+      }
     }
     return { found: false };
   }
 
-  /** The passage's normalised text with, for each of its characters, the index in p.text. */
-  _normOf(p) {
-    if (!this._normCache) this._normCache = new Map();
-    let entry = this._normCache.get(p.id);
-    if (!entry) {
-      entry = normalizeWithMap(p.text);
-      this._normCache.set(p.id, entry);
+  /** The passage squeezed (see squeezeWithMap), cached. */
+  _sqOf(p) {
+    if (!this._sqCache) this._sqCache = new Map();
+    let sq = this._sqCache.get(p.id);
+    if (!sq) {
+      sq = squeezeWithMap(p.text);
+      this._sqCache.set(p.id, sq);
     }
-    return entry;
+    return sq;
   }
 
-  /** Where the parts occur in order in p, as raw [start, end) offsets, or null. */
-  _spanIn(p, parts) {
-    const { norm } = this._normOf(p);
-    let from = 0;
-    let start = -1;
-    let end = -1;
-    for (const part of parts) {
-      if (!part) return null;
-      const i = norm.indexOf(part, from);
-      if (i < 0) return null;
-      if (start < 0) start = i;
-      end = i + part.length;
-      from = end;
+  /** All passages joined by newlines and squeezed, with each passage's raw offset. */
+  _joined() {
+    if (!this._joinedCache) {
+      const starts = [];
+      let raw = "";
+      for (const p of this.passages) {
+        if (raw) raw += "\n";
+        starts.push(raw.length);
+        raw += p.text;
+      }
+      this._joinedCache = { raw, starts, sq: squeezeWithMap(raw) };
     }
-    return this._rawSpan(p, start, end);
+    return this._joinedCache;
   }
 
-  _rawSpan(p, normStart, normEnd) {
-    const { map } = this._normOf(p);
-    return { start: map[normStart], end: map[Math.max(normStart, normEnd - 1)] + 1 };
+  /** The passage's words, squeezed, with raw offsets and a 4-gram index. */
+  _tokensOf(p) {
+    if (!this._tokCache) this._tokCache = new Map();
+    let T = this._tokCache.get(p.id);
+    if (!T) {
+      T = { keys: [], starts: [], ends: [], index: new Map() };
+      for (const m of p.text.matchAll(/\S+/g)) {
+        const key = squeezeWithMap(m[0]).s;
+        if (!key) continue;
+        T.keys.push(key);
+        T.starts.push(m.index);
+        T.ends.push(m.index + m[0].length);
+      }
+      for (let i = 0; i + 4 <= T.keys.length; i += 1) {
+        const g = T.keys.slice(i, i + 4).join(" ");
+        if (!T.index.has(g)) T.index.set(g, []);
+        T.index.get(g).push(i);
+      }
+      this._tokCache.set(p.id, T);
+    }
+    return T;
   }
 
-  _hit(p, span, citedId) {
+  /** Where the squeezed parts occur in order in p, as raw [start, end) offsets, or null. */
+  _findIn(p, parts) {
+    const sq = this._sqOf(p);
+    const at = findParts(sq, p.text, parts);
+    return at ? { start: sq.map[at.start], end: sq.map[at.end - 1] + 1 } : null;
+  }
+
+  _hit(p, span, citedKey) {
     return {
       found: true,
       passageId: p.id,
       page: p.page,
       sectionId: p.sectionId,
       sentence: sentenceAround(p.text, span.start, span.end),
-      mismatch: !!citedId && String(citedId).trim() !== p.id,
+      mismatch: !!citedKey && citedKey !== p.id,
     };
-  }
-
-  _locate(part) {
-    const probe = part.slice(0, 60);
-    for (const p of this.passages) {
-      if (normalizeForMatch(p.text).includes(probe)) return { passageId: p.id, page: p.page, sectionId: p.sectionId };
-    }
-    // The quote spans two passages: find the one holding its start.
-    const head = part.slice(0, 24);
-    const hit = this.passages.find((p) => normalizeForMatch(p.text).includes(head));
-    return hit ? { passageId: hit.id, page: hit.page, sectionId: hit.sectionId } : {};
   }
 
   /** Read a pdf.js document into a Paper, keeping page breaks. */
